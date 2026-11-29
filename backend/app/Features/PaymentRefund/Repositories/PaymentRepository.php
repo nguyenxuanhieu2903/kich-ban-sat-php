@@ -258,8 +258,9 @@ class PaymentRepository extends BaseRepository
                 'SELECT p.`id`, p.`room_participant_id`, p.`payment_type`, p.`amount`, p.`paid_amount`,
                         p.`status`, p.`deadline_at`, p.`paid_at`, p.`expired_at`, p.`created_at`, p.`updated_at`,
                         rp.`user_id`, rp.`game_room_id`, rp.`status` AS `participant_status`,
+                        rp.`cancel_reason` AS `participant_cancel_reason`,
                         u.`full_name` AS `user_name`, u.`email` AS `user_email`,
-                        gr.`title` AS `room_title`
+                        gr.`title` AS `room_title`, gr.`status` AS `room_status`, gr.`target_time_slot`
                  FROM `player_payments` p
                  INNER JOIN `room_participants` rp ON rp.`id` = p.`room_participant_id`
                  INNER JOIN `users` u ON u.`id` = rp.`user_id`
@@ -316,6 +317,10 @@ class PaymentRepository extends BaseRepository
                 $currentPaid = (int) $lockedPayment['paid_amount'];
                 $totalAmount = (int) $lockedPayment['amount'];
                 $remaining = max(0, $totalAmount - $currentPaid);
+
+                if (strtoupper((string) ($lockedPayment['status'] ?? '')) === 'CANCELLED') {
+                    throw new \InvalidArgumentException('Khoản thanh toán này đã bị hủy hoặc đã hoàn tiền, không thể thanh toán lại');
+                }
 
                 if ($remaining <= 0 || $lockedPayment['status'] === 'PAID') {
                     throw new \InvalidArgumentException('Khoản thanh toán này đã được thanh toán đầy đủ');

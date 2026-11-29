@@ -72,6 +72,7 @@ export function formatRoomStatus(status) {
     IN_PROGRESS: 'Đang diễn ra',
     COMPLETED: 'Đã hoàn tất',
     CANCELLED: 'Đã hủy',
+    EXPIRED: 'Đã hết hạn',
   };
   return map[s] || status || 'Đang cập nhật';
 }

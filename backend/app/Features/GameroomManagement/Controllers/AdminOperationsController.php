@@ -60,8 +60,8 @@ class AdminOperationsController
             return Response::fail('Không tìm thấy phòng chơi yêu cầu', 'ROOM_NOT_FOUND', 404);
         }
         $roomStatusUpper = strtoupper((string) ($room['status'] ?? ''));
-        if (in_array($roomStatusUpper, ['CANCELLED', 'COMPLETED'], true)) {
-            return Response::fail('Không thể phân công Quản trò cho phòng đã hủy hoặc đã hoàn tất', 'INVALID_ROOM_STATUS', 400);
+        if (in_array($roomStatusUpper, ['CANCELLED', 'COMPLETED', 'EXPIRED'], true)) {
+            return Response::fail('Không thể phân công Quản trò cho phòng đã hủy, đã hết hạn hoặc đã hoàn tất', 'INVALID_ROOM_STATUS', 400);
         }
         if ($roomStatusUpper === 'IN_PROGRESS') {
             return Response::fail('Phòng chơi đang diễn ra, không thể thay đổi Quản trò giữa chừng', 'SESSION_IN_PROGRESS', 409);
@@ -147,13 +147,22 @@ class AdminOperationsController
             }
         }
 
-        // Phương án 1: Kiểm tra trùng khung giờ theo thời lượng từng kịch bản + 30 phút đệm nghỉ/dọn phòng
-        // (Ca IN_PROGRESS tính từ giờ bấm bắt đầu thực tế started_at + thời lượng kịch bản + 30 phút đệm)
+        // Chặn phân công Quản trò cho phòng/ca đã quá thời gian diễn ra
         if ($slotStart !== null && $slotEnd !== null) {
             $myS = strtotime($slotStart);
             $myE = strtotime($slotEnd);
             $nowTs = time();
 
+            if ($myS !== false && ($myS < ($nowTs - 3600) || ($myE !== false && $myE <= $nowTs))) {
+                return Response::fail(
+                    'Khung giờ của phòng chơi này đã qua (' . date('H:i d/m/Y', $myS) . '), không thể phân công Quản trò cho lịch trong quá khứ.',
+                    'ROOM_SLOT_EXPIRED',
+                    422
+                );
+            }
+
+            // Kiểm tra trùng khung giờ theo thời lượng từng kịch bản + 30 phút đệm nghỉ/dọn phòng
+            // Ca IN_PROGRESS chiếm ĐỒNG THỜI cả khung giờ đang chạy thực tế (started_at) VÀ khung giờ gốc đã đặt (start_at)
             $otherSessStmt = $this->pdo->prepare(
                 'SELECT s.`game_room_id`, s.`status`, s.`start_at`, s.`end_at`, s.`started_at`,
                         COALESCE(g.`duration_minutes`, 210) AS `duration_minutes`
@@ -164,7 +173,8 @@ class AdminOperationsController
                  WHERE da.`dm_user_id` = :dm_uid
                    AND da.`status` IN (\'PENDING\', \'ACCEPTED\')
                    AND s.`game_room_id` != :rid
-                   AND s.`status` IN (\'SCHEDULED\', \'IN_PROGRESS\')'
+                   AND s.`status` IN (\'SCHEDULED\', \'IN_PROGRESS\')
+                   AND gr.`status` NOT IN (\'CANCELLED\', \'COMPLETED\', \'EXPIRED\')'
             );
             $otherSessStmt->execute([':dm_uid' => $dmUserId, ':rid' => $roomId]);
             $checkedRooms = [];
@@ -173,41 +183,48 @@ class AdminOperationsController
                 $checkedRooms[$oRid] = true;
                 $oDur = max(60, (int) ($osRow['duration_minutes'] ?? 210));
                 $isRun = strtoupper((string) $osRow['status']) === 'IN_PROGRESS';
-                $os = $isRun && !empty($osRow['started_at'])
-                    ? strtotime((string) $osRow['started_at'])
-                    : strtotime((string) ($osRow['start_at'] ?? ''));
-                if ($os === false) {
-                    $os = $isRun ? $nowTs : false;
+
+                $windows = [];
+                if (!empty($osRow['start_at']) && strtotime((string) $osRow['start_at']) !== false) {
+                    $s1 = strtotime((string) $osRow['start_at']);
+                    $e1 = !empty($osRow['end_at']) && strtotime((string) $osRow['end_at']) !== false
+                        ? max(strtotime((string) $osRow['end_at']), $s1 + $oDur * 60)
+                        : ($s1 + $oDur * 60);
+                    $windows[] = [$s1, $e1];
                 }
-                if ($os === false) {
-                    continue;
-                }
-                $oe = $os + $oDur * 60;
                 if ($isRun) {
-                    $oe = max($oe, $nowTs + 60);
+                    $s2 = !empty($osRow['started_at']) && strtotime((string) $osRow['started_at']) !== false
+                        ? strtotime((string) $osRow['started_at'])
+                        : $nowTs;
+                    $e2 = max($s2 + $oDur * 60, $nowTs + 60);
+                    $windows[] = [$s2, $e2];
                 }
-                if ($myS < ($oe + 1800) && $myE > ($os - 1800)) {
-                    $freeAt = date('H:i d/m', $oe + 1800);
-                    $spanTxt = date('H:i', $os) . '–' . date('H:i', $oe);
-                    return Response::fail(
-                        "Quản trò này đã bận dẫn phòng #{$oRid} ({$spanTxt} + 30 phút nghỉ, rảnh lại từ {$freeAt}), không thể gán trùng khung giờ.",
-                        'DM_SCHEDULE_CONFLICT',
-                        409
-                    );
+
+                foreach ($windows as [$os, $oe]) {
+                    if ($myS < ($oe + 1800) && $myE > ($os - 1800)) {
+                        $freeAt = date('H:i d/m', $oe + 1800);
+                        $spanTxt = date('H:i', $os) . '–' . date('H:i', $oe);
+                        return Response::fail(
+                            "Quản trò này đã bận dẫn phòng #{$oRid} ({$spanTxt} + 30 phút nghỉ, rảnh lại từ {$freeAt}), không thể gán trùng khung giờ.",
+                            'DM_SCHEDULE_CONFLICT',
+                            409
+                        );
+                    }
                 }
             }
 
-            // Kiểm tra thêm các phòng khác đã gán DM này (PENDING/ACCEPTED) nhưng chưa khởi tạo dòng sessions
+            // Kiểm tra thêm các phòng khác đã gán DM này (PENDING/ACCEPTED) nhưng chưa khởi tạo dòng sessions (cả target_time_slot lẫn schedule_proposals)
             $otherDaStmt = $this->pdo->prepare(
-                'SELECT gr.`id`, gr.`status`, gr.`target_time_slot`, COALESCE(g.`duration_minutes`, 210) AS `duration_minutes`
+                'SELECT gr.`id`, gr.`status`, gr.`target_time_slot`,
+                        (SELECT sp.`proposed_start_at` FROM `schedule_proposals` sp WHERE sp.`game_room_id` = gr.`id` AND sp.`status` IN (\'PROPOSED\', \'CONFIRMED\') ORDER BY sp.`id` DESC LIMIT 1) AS `proposed_start_at`,
+                        COALESCE(g.`duration_minutes`, 210) AS `duration_minutes`
                  FROM `dm_assignments` da
                  INNER JOIN `game_rooms` gr ON gr.`id` = da.`game_room_id`
                  INNER JOIN `games` g ON g.`id` = gr.`game_id`
                  WHERE da.`dm_user_id` = :dm_uid
                    AND da.`status` IN (\'PENDING\', \'ACCEPTED\')
                    AND gr.`id` != :rid
-                   AND gr.`status` NOT IN (\'CANCELLED\', \'COMPLETED\')
-                   AND gr.`target_time_slot` IS NOT NULL'
+                   AND gr.`status` NOT IN (\'CANCELLED\', \'COMPLETED\', \'EXPIRED\')'
             );
             $otherDaStmt->execute([':dm_uid' => $dmUserId, ':rid' => $roomId]);
             foreach ($otherDaStmt->fetchAll(PDO::FETCH_ASSOC) as $oda) {
@@ -215,7 +232,8 @@ class AdminOperationsController
                 if (isset($checkedRooms[$oRid])) {
                     continue;
                 }
-                $os = strtotime((string) $oda['target_time_slot']);
+                $slotCandidate = trim((string) ($oda['proposed_start_at'] ?? $oda['target_time_slot'] ?? ''));
+                $os = $slotCandidate !== '' ? strtotime($slotCandidate) : false;
                 if ($os === false) {
                     continue;
                 }
@@ -315,6 +333,28 @@ class AdminOperationsController
             return Response::fail('Không tìm thấy ca phân công quản trò yêu cầu', 'ASSIGNMENT_NOT_FOUND', 404);
         }
 
+        // Chặn thu hồi Quản trò khi buổi chơi đang diễn ra hoặc phòng đã đóng
+        $assignRoomStatus = strtoupper((string) ($assignment['room_status'] ?? ''));
+        if ($assignRoomStatus === 'IN_PROGRESS') {
+            return Response::fail('Buổi chơi đang diễn ra, không thể thu hồi Quản trò giữa chừng', 'SESSION_IN_PROGRESS', 409);
+        }
+        if (in_array($assignRoomStatus, ['CANCELLED', 'COMPLETED', 'EXPIRED'], true)) {
+            return Response::fail('Phòng chơi đã đóng, không thể thu hồi phân công Quản trò', 'INVALID_ROOM_STATUS', 409);
+        }
+        if (!empty($assignment['game_room_id'])) {
+            $runSessChk = $this->pdo->prepare(
+                "SELECT `status` FROM `sessions` WHERE `game_room_id` = :rid ORDER BY `id` DESC LIMIT 1"
+            );
+            $runSessChk->execute([':rid' => (int) $assignment['game_room_id']]);
+            $curSessSt = strtoupper((string) ($runSessChk->fetchColumn() ?: ''));
+            if ($curSessSt === 'IN_PROGRESS') {
+                return Response::fail('Buổi chơi đang diễn ra, không thể thu hồi Quản trò giữa chừng', 'SESSION_IN_PROGRESS', 409);
+            }
+            if ($curSessSt === 'COMPLETED') {
+                return Response::fail('Buổi chơi đã hoàn tất, không thể thu hồi Quản trò', 'INVALID_SESSION_STATUS', 409);
+            }
+        }
+
         $body = $request->getBodyParams();
         $reason = isset($body['reason']) ? trim((string) $body['reason']) : 'Thu hồi phân công quản trò';
 
@@ -411,8 +451,8 @@ class AdminOperationsController
             return Response::fail('Không tìm thấy phòng chơi yêu cầu', 'ROOM_NOT_FOUND', 404);
         }
         $roomStatusUpper = strtoupper((string) ($room['status'] ?? ''));
-        if (in_array($roomStatusUpper, ['CANCELLED', 'COMPLETED'], true)) {
-            return Response::fail('Không thể gán phòng vật lý cho phòng đã hủy hoặc đã hoàn tất', 'INVALID_ROOM_STATUS', 400);
+        if (in_array($roomStatusUpper, ['CANCELLED', 'COMPLETED', 'EXPIRED'], true)) {
+            return Response::fail('Không thể gán phòng vật lý cho phòng đã hủy, đã hết hạn hoặc đã hoàn tất', 'INVALID_ROOM_STATUS', 400);
         }
         if ($roomStatusUpper === 'IN_PROGRESS') {
             return Response::fail('Phòng chơi đang diễn ra, không thể đổi phòng vật lý giữa chừng', 'SESSION_IN_PROGRESS', 409);
@@ -495,12 +535,19 @@ class AdminOperationsController
             $effEnd = date('Y-m-d H:i:s', $ts + $durMins * 60);
         }
 
-        // Phương án 1: Kiểm tra trùng khung giờ phòng vật lý theo thời lượng từng kịch bản + 30 phút dọn phòng
-        if ($physicalRoomId !== null) {
-            $myS = strtotime($effStart);
-            $myE = strtotime($effEnd);
-            $nowTs = time();
+        // Chặn gán phòng vật lý cho lịch đã quá hạn và kiểm tra trùng khung giờ + 30 phút dọn phòng
+        $myS = strtotime($effStart);
+        $myE = strtotime($effEnd);
+        $nowTs = time();
+        if ($myS !== false && ($myS < ($nowTs - 3600) || ($myE !== false && $myE <= $nowTs))) {
+            return Response::fail(
+                'Khung giờ của phòng chơi này đã qua (' . date('H:i d/m/Y', $myS) . '), không thể gán phòng vật lý cho lịch trong quá khứ.',
+                'ROOM_SLOT_EXPIRED',
+                422
+            );
+        }
 
+        if ($physicalRoomId !== null) {
             $otherPrSessStmt = $this->pdo->prepare(
                 "SELECT s.`game_room_id`, s.`status`, s.`start_at`, s.`end_at`, s.`started_at`,
                         COALESCE(g.`duration_minutes`, 210) AS `duration_minutes`
@@ -509,33 +556,40 @@ class AdminOperationsController
                  INNER JOIN `games` g ON g.`id` = gr.`game_id`
                  WHERE s.`physical_room_id` = :pr_id
                    AND s.`game_room_id` != :rid
-                   AND s.`status` IN ('SCHEDULED', 'IN_PROGRESS')"
+                   AND s.`status` IN ('SCHEDULED', 'IN_PROGRESS')
+                   AND gr.`status` NOT IN ('CANCELLED', 'COMPLETED', 'EXPIRED')"
             );
             $otherPrSessStmt->execute([':pr_id' => $physicalRoomId, ':rid' => $roomId]);
             foreach ($otherPrSessStmt->fetchAll(PDO::FETCH_ASSOC) as $opRow) {
                 $oDur = max(60, (int) ($opRow['duration_minutes'] ?? 210));
                 $isRun = strtoupper((string) $opRow['status']) === 'IN_PROGRESS';
-                $os = $isRun && !empty($opRow['started_at'])
-                    ? strtotime((string) $opRow['started_at'])
-                    : strtotime((string) ($opRow['start_at'] ?? ''));
-                if ($os === false) {
-                    $os = $isRun ? $nowTs : false;
+
+                $windows = [];
+                if (!empty($opRow['start_at']) && strtotime((string) $opRow['start_at']) !== false) {
+                    $s1 = strtotime((string) $opRow['start_at']);
+                    $e1 = !empty($opRow['end_at']) && strtotime((string) $opRow['end_at']) !== false
+                        ? max(strtotime((string) $opRow['end_at']), $s1 + $oDur * 60)
+                        : ($s1 + $oDur * 60);
+                    $windows[] = [$s1, $e1];
                 }
-                if ($os === false) {
-                    continue;
-                }
-                $oe = $os + $oDur * 60;
                 if ($isRun) {
-                    $oe = max($oe, $nowTs + 60);
+                    $s2 = !empty($opRow['started_at']) && strtotime((string) $opRow['started_at']) !== false
+                        ? strtotime((string) $opRow['started_at'])
+                        : $nowTs;
+                    $e2 = max($s2 + $oDur * 60, $nowTs + 60);
+                    $windows[] = [$s2, $e2];
                 }
-                if ($myS !== false && $myE !== false && $myS < ($oe + 1800) && $myE > ($os - 1800)) {
-                    $freeAt = date('H:i d/m', $oe + 1800);
-                    $spanTxt = date('H:i', $os) . '–' . date('H:i', $oe);
-                    return Response::fail(
-                        "Phòng vật lý đã có lịch phòng #{$opRow['game_room_id']} ({$spanTxt} + 30 phút dọn phòng, trống lại từ {$freeAt}).",
-                        'PHYSICAL_ROOM_CONFLICT',
-                        409
-                    );
+
+                foreach ($windows as [$os, $oe]) {
+                    if ($myS !== false && $myE !== false && $myS < ($oe + 1800) && $myE > ($os - 1800)) {
+                        $freeAt = date('H:i d/m', $oe + 1800);
+                        $spanTxt = date('H:i', $os) . '–' . date('H:i', $oe);
+                        return Response::fail(
+                            "Phòng vật lý đã có lịch phòng #{$opRow['game_room_id']} ({$spanTxt} + 30 phút dọn phòng, trống lại từ {$freeAt}).",
+                            'PHYSICAL_ROOM_CONFLICT',
+                            409
+                        );
+                    }
                 }
             }
 
@@ -790,6 +844,9 @@ class AdminOperationsController
         if ($startTs === false || $endTs === false || $startTs >= $endTs) {
             return Response::fail('Thời gian bắt đầu phải hợp lệ và trước thời gian kết thúc', 'VALIDATION_ERROR', 422);
         }
+        if ($startTs < (time() - 300)) {
+            return Response::fail('Không thể khóa phòng vật lý cho thời gian trong quá khứ', 'PAST_TIME_NOT_ALLOWED', 422);
+        }
 
         // Kiểm tra phòng vật lý tồn tại, active và không bảo trì (tự suy ra venue_id nếu không truyền)
         if ($venueId > 0) {
@@ -811,20 +868,43 @@ class AdminOperationsController
             return Response::fail('Phòng vật lý đang bảo trì hoặc không khả dụng', 'PHYSICAL_ROOM_UNAVAILABLE', 422);
         }
 
-        // Kiểm tra xung đột với Session đã có (kèm khoảng đệm 30 phút dọn phòng)
+        // Kiểm tra xung đột với Session đã có (kèm 30 phút dọn phòng, bao gồm cả giờ chạy thực tế nếu ca IN_PROGRESS bắt đầu sớm)
         $conflictStmt = $this->pdo->prepare(
-            'SELECT COUNT(*) FROM `sessions`
-             WHERE `physical_room_id` = :pr_id
-               AND `status` IN (\'SCHEDULED\', \'IN_PROGRESS\')
-               AND `start_at` < DATE_ADD(:end_at, INTERVAL 30 MINUTE)
-               AND `end_at` > DATE_SUB(:start_at, INTERVAL 30 MINUTE)'
+            "SELECT s.`game_room_id`, s.`status`, s.`start_at`, s.`end_at`, s.`started_at`,
+                    COALESCE(g.`duration_minutes`, 210) AS `duration_minutes`
+             FROM `sessions` s
+             INNER JOIN `game_rooms` gr ON gr.`id` = s.`game_room_id`
+             INNER JOIN `games` g ON g.`id` = gr.`game_id`
+             WHERE s.`physical_room_id` = :pr_id
+               AND s.`status` IN ('SCHEDULED', 'IN_PROGRESS')
+               AND gr.`status` NOT IN ('CANCELLED', 'COMPLETED', 'EXPIRED')"
         );
         $conflictStmt->bindValue(':pr_id', $physicalRoomId, PDO::PARAM_INT);
-        $conflictStmt->bindValue(':end_at', $endAt, PDO::PARAM_STR);
-        $conflictStmt->bindValue(':start_at', $startAt, PDO::PARAM_STR);
         $conflictStmt->execute();
-        if ((int) $conflictStmt->fetchColumn() > 0) {
-            return Response::fail('Phòng vật lý đã có lịch chơi trong khung giờ này', 'PHYSICAL_ROOM_CONFLICT', 409);
+        $nowBlockTs = time();
+        foreach ($conflictStmt->fetchAll(PDO::FETCH_ASSOC) as $cRow) {
+            $cDur = max(60, (int) ($cRow['duration_minutes'] ?? 210));
+            $cRun = strtoupper((string) $cRow['status']) === 'IN_PROGRESS';
+            $cWindows = [];
+            if (!empty($cRow['start_at']) && strtotime((string) $cRow['start_at']) !== false) {
+                $cs1 = strtotime((string) $cRow['start_at']);
+                $ce1 = !empty($cRow['end_at']) && strtotime((string) $cRow['end_at']) !== false
+                    ? max(strtotime((string) $cRow['end_at']), $cs1 + $cDur * 60)
+                    : ($cs1 + $cDur * 60);
+                $cWindows[] = [$cs1, $ce1];
+            }
+            if ($cRun) {
+                $cs2 = !empty($cRow['started_at']) && strtotime((string) $cRow['started_at']) !== false
+                    ? strtotime((string) $cRow['started_at'])
+                    : $nowBlockTs;
+                $ce2 = max($cs2 + $cDur * 60, $nowBlockTs + 60);
+                $cWindows[] = [$cs2, $ce2];
+            }
+            foreach ($cWindows as [$cs, $ce]) {
+                if ($startTs < ($ce + 1800) && $endTs > ($cs - 1800)) {
+                    return Response::fail('Phòng vật lý đã có lịch chơi trong khung giờ này', 'PHYSICAL_ROOM_CONFLICT', 409);
+                }
+            }
         }
 
         // Kiểm tra xung đột với offline block khác
@@ -1008,11 +1088,12 @@ class AdminOperationsController
              WHERE `end_at` > DATE_SUB(NOW(), INTERVAL 1 DAY)'
         )->fetchAll(PDO::FETCH_ASSOC);
 
-        // 6. Tải các phân công DM mới nhất cho từng phòng chơi
+        // 6. Tải các phân công DM mới nhất cho từng phòng chơi (gồm cả lịch từ schedule_proposals nếu chưa có target_time_slot)
         $allAssignments = $this->pdo->query(
             'SELECT a.`id`, a.`game_room_id`, a.`dm_user_id`, a.`status`, a.`reason`,
                     u.`full_name` AS `dm_name`,
                     gr.`status` AS `room_status`, gr.`target_time_slot`, gr.`title` AS `room_title`,
+                    (SELECT sp.`proposed_start_at` FROM `schedule_proposals` sp WHERE sp.`game_room_id` = gr.`id` AND sp.`status` IN (\'PROPOSED\', \'CONFIRMED\') ORDER BY sp.`id` DESC LIMIT 1) AS `proposed_start_at`,
                     COALESCE(g.`duration_minutes`, 210) AS `duration_minutes`
              FROM `dm_assignments` a
              INNER JOIN `users` u ON u.`id` = a.`dm_user_id`
@@ -1116,68 +1197,69 @@ class AdminOperationsController
             return ($aStart < ($bEnd + $bufferSeconds)) && ($aEnd > ($bStart - $bufferSeconds));
         };
 
-        // Chuẩn hóa khung giờ bận thực tế theo thời lượng từng kịch bản (Phương án 1: IN_PROGRESS tính từ started_at + duration_minutes)
+        // Chuẩn hóa khung giờ bận thực tế theo thời lượng từng kịch bản
+        // (Ca IN_PROGRESS giữ ĐỒNG THỜI khung giờ đang chạy thực tế started_at VÀ khung giờ đặt trước start_at)
         $nowTs = time();
         $dmBusySlots = [];
         $prBusySlots = [];
         foreach ($activeSessions as $as) {
             $isRunning = strtoupper((string) ($as['status'] ?? '')) === 'IN_PROGRESS';
             $asDur = max(60, (int) ($as['duration_minutes'] ?? 210));
-            $st = null;
-            if ($isRunning && !empty($as['started_at'])) {
-                $t = strtotime((string) $as['started_at']);
-                if ($t !== false) {
-                    $st = $t;
-                }
-            }
-            if ($st === null && !empty($as['start_at'])) {
-                $t = strtotime((string) $as['start_at']);
-                if ($t !== false) {
-                    $st = $t;
-                }
-            }
-            if ($st === null && $isRunning) {
-                $st = $nowTs;
-            }
-            if ($st === null) {
-                continue;
-            }
-            $en = $st + $asDur * 60;
-            if ($isRunning) {
-                $en = max($en, $nowTs + 60);
-            }
-            $spanStr = date('H:i', $st) . '–' . date('H:i', $en);
-            $dayKey = date('Y-m-d', $st);
-            $slotLabel = $isRunning
-                ? 'Phòng #' . (int) $as['game_room_id'] . ' (Đang dẫn đến ' . date('H:i', $en) . ')'
-                : 'Phòng #' . (int) $as['game_room_id'] . ' (' . date('d/m', $st) . ' ' . $spanStr . ')';
-
+            $asRid = (int) $as['game_room_id'];
             $dmUid = (int) ($as['dm_user_id'] ?? 0);
-            if ($dmUid > 0 && in_array(strtoupper((string) ($as['dm_assignment_status'] ?? 'ACCEPTED')), ['PENDING', 'ACCEPTED'], true)) {
-                $dmBusySlots[$dmUid][] = [
-                    'room_id' => (int) $as['game_room_id'],
-                    'start' => $st,
-                    'end' => $en,
-                    'day' => $dayKey,
-                    'in_progress' => $isRunning,
-                    'span' => $spanStr,
-                    'label' => $slotLabel,
-                ];
+            $hasActiveDmSlot = $dmUid > 0 && in_array(strtoupper((string) ($as['dm_assignment_status'] ?? 'ACCEPTED')), ['PENDING', 'ACCEPTED'], true);
+            $prId = (int) ($as['physical_room_id'] ?? 0);
+
+            $slotWindows = [];
+            if (!empty($as['start_at']) && strtotime((string) $as['start_at']) !== false) {
+                $stSched = strtotime((string) $as['start_at']);
+                $enSched = !empty($as['end_at']) && strtotime((string) $as['end_at']) !== false
+                    ? max(strtotime((string) $as['end_at']), $stSched + $asDur * 60)
+                    : ($stSched + $asDur * 60);
+                $slotWindows[] = ['start' => $stSched, 'end' => $enSched, 'running' => false];
+            }
+            if ($isRunning) {
+                $stRun = !empty($as['started_at']) && strtotime((string) $as['started_at']) !== false
+                    ? strtotime((string) $as['started_at'])
+                    : $nowTs;
+                $enRun = max($stRun + $asDur * 60, $nowTs + 60);
+                $slotWindows[] = ['start' => $stRun, 'end' => $enRun, 'running' => true];
             }
 
-            $prId = (int) ($as['physical_room_id'] ?? 0);
-            if ($prId > 0) {
-                $prBusySlots[$prId][] = [
-                    'room_id' => (int) $as['game_room_id'],
-                    'start' => $st,
-                    'end' => $en,
-                    'day' => $dayKey,
-                    'in_progress' => $isRunning,
-                    'span' => $spanStr,
-                    'label' => $isRunning
-                        ? 'Phòng #' . (int) $as['game_room_id'] . ' (Đang diễn ra đến ' . date('H:i', $en) . ')'
-                        : 'Phòng #' . (int) $as['game_room_id'] . ' (' . date('d/m', $st) . ' ' . $spanStr . ')',
-                ];
+            foreach ($slotWindows as $sw) {
+                $st = $sw['start'];
+                $en = $sw['end'];
+                $wRun = $sw['running'];
+                $spanStr = date('H:i', $st) . '–' . date('H:i', $en);
+                $dayKey = date('Y-m-d', $st);
+                $slotLabel = $wRun
+                    ? 'Phòng #' . $asRid . ' (Đang dẫn đến ' . date('H:i', $en) . ')'
+                    : 'Phòng #' . $asRid . ' (' . date('d/m', $st) . ' ' . $spanStr . ')';
+
+                if ($hasActiveDmSlot) {
+                    $dmBusySlots[$dmUid][] = [
+                        'room_id' => $asRid,
+                        'start' => $st,
+                        'end' => $en,
+                        'day' => $dayKey,
+                        'in_progress' => $wRun,
+                        'span' => $spanStr,
+                        'label' => $slotLabel,
+                    ];
+                }
+                if ($prId > 0) {
+                    $prBusySlots[$prId][] = [
+                        'room_id' => $asRid,
+                        'start' => $st,
+                        'end' => $en,
+                        'day' => $dayKey,
+                        'in_progress' => $wRun,
+                        'span' => $spanStr,
+                        'label' => $wRun
+                            ? 'Phòng #' . $asRid . ' (Đang diễn ra đến ' . date('H:i', $en) . ')'
+                            : 'Phòng #' . $asRid . ' (' . date('d/m', $st) . ' ' . $spanStr . ')',
+                    ];
+                }
             }
         }
         foreach ($activeDmBookings as $da) {
@@ -1195,7 +1277,7 @@ class AdminOperationsController
                 continue;
             }
             $daDur = max(60, (int) ($da['duration_minutes'] ?? 210));
-            [$st, $en] = $parseWindow(null, null, $da['target_time_slot'] ?? null, $daDur);
+            [$st, $en] = $parseWindow($da['proposed_start_at'] ?? null, null, $da['target_time_slot'] ?? null, $daDur);
             if ($st === null && $isRunning) {
                 $st = $nowTs;
                 $en = $st + $daDur * 60;
@@ -1247,13 +1329,16 @@ class AdminOperationsController
             $occupiedSeats = $seatCalc['occupied_seats'];
             $requiredCap = max($occupiedSeats, (int) ($r['min_players'] ?? 1));
 
-            $isClosed = in_array(strtoupper((string) $r['status']), ['CANCELLED', 'COMPLETED'], true);
+            $isClosed = in_array(strtoupper((string) $r['status']), ['CANCELLED', 'COMPLETED', 'EXPIRED'], true);
+            $isRunningRoom = strtoupper((string) $r['status']) === 'IN_PROGRESS';
+            $isExpired = !$isClosed && !$isRunningRoom && $slotStart !== null
+                && ($slotStart < ($nowTs - 3600) || ($slotEnd !== null && $slotEnd <= $nowTs));
             $currentDmId = $latestDa !== null ? (int) $latestDa['dm_user_id'] : null;
             $currentPrId = $sess !== null && !empty($sess['physical_room_id']) ? (int) $sess['physical_room_id'] : null;
 
             $dmOptions = [];
             $prOptions = [];
-            if (!$isClosed) {
+            if (!$isClosed && !$isExpired) {
                 foreach ($dms as $d) {
                     $did = (int) $d['id'];
                     $busyReason = null;
@@ -1362,6 +1447,7 @@ class AdminOperationsController
                 'game_name' => $r['game_name'],
                 'duration_minutes' => $dur,
                 'status' => $r['status'],
+                'is_expired' => $isExpired,
                 'current_players' => $occupiedSeats,
                 'min_players' => $minP,
                 'max_players' => (int) $r['max_players'],
@@ -1491,6 +1577,28 @@ class AdminOperationsController
 
         $this->pdo->beginTransaction();
         try {
+            if ($newMaint === 1) {
+                $runningInPr = $this->pdo->prepare(
+                    "SELECT s.`id`, s.`game_room_id`, gr.`title`
+                     FROM `sessions` s
+                     INNER JOIN `game_rooms` gr ON gr.`id` = s.`game_room_id`
+                     WHERE s.`physical_room_id` = :pr_id
+                       AND s.`status` = 'IN_PROGRESS'
+                       AND gr.`status` NOT IN ('CANCELLED', 'COMPLETED', 'EXPIRED')
+                     LIMIT 1 FOR UPDATE"
+                );
+                $runningInPr->execute([':pr_id' => $roomId]);
+                $runningRow = $runningInPr->fetch(PDO::FETCH_ASSOC);
+                if ($runningRow !== false) {
+                    $this->pdo->rollBack();
+                    return Response::fail(
+                        "Phòng vật lý '{$pr['name']}' hiện đang có buổi chơi diễn ra (Phòng #{$runningRow['game_room_id']}), không thể bật bảo trì lúc này.",
+                        'PHYSICAL_ROOM_IN_USE',
+                        409
+                    );
+                }
+            }
+
             $upStmt = $this->pdo->prepare('UPDATE `physical_rooms` SET `is_maintenance` = :m, `updated_at` = NOW() WHERE `id` = :id');
             $upStmt->bindValue(':m', $newMaint, PDO::PARAM_INT);
             $upStmt->bindValue(':id', $roomId, PDO::PARAM_INT);

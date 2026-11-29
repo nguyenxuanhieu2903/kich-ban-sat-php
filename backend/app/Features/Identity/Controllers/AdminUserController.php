@@ -122,11 +122,25 @@ class AdminUserController
                 return Response::fail('Admin không thể tự khóa hoặc vô hiệu hóa tài khoản của chính mình', 'CANNOT_SUSPEND_SELF', 400);
             }
 
+            // Chặn khóa tài khoản Quản trò đang trực tiếp dẫn buổi chơi IN_PROGRESS
+            $revokedDmShifts = 0;
+            if ($newStatus === 'SUSPENDED' || $newStatus === 'INACTIVE') {
+                $runningShift = $this->findRunningDmSession($targetUserId);
+                if ($runningShift !== null) {
+                    return Response::fail(
+                        "Quản trò này đang điều hành buổi chơi phòng #{$runningShift['game_room_id']}, không thể khóa tài khoản lúc này. Vui lòng hoàn tất ca chơi trước.",
+                        'DM_HAS_ACTIVE_SESSION',
+                        409
+                    );
+                }
+            }
+
             $updateData['status'] = $newStatus;
 
-            // Xử lý hệ quả khi khóa tài khoản (Account Suspension Lifecycle - Điểm 2)
+            // Xử lý hệ quả khi khóa tài khoản (dọn phòng FORMING cho Player & thu hồi ca chưa chạy cho DM)
             if ($newStatus === 'SUSPENDED' || $newStatus === 'INACTIVE') {
                 $this->handleAccountSuspension($targetUserId);
+                $revokedDmShifts = $this->revokeUpcomingDmShifts($targetUserId, 'Tài khoản Quản trò đã bị tạm khóa');
             }
         }
 
@@ -137,7 +151,7 @@ class AdminUserController
                 'UPDATE_USER',
                 'USER',
                 $targetUserId,
-                $updateData
+                $updateData + (isset($revokedDmShifts) && $revokedDmShifts > 0 ? ['revoked_dm_shifts' => $revokedDmShifts] : [])
             );
         }
 
@@ -146,9 +160,15 @@ class AdminUserController
             unset($updated['password_hash']);
         }
 
+        $revokedCount = isset($revokedDmShifts) ? (int) $revokedDmShifts : 0;
+        $respMsg = $revokedCount > 0
+            ? "Cập nhật tài khoản thành công và đã tự động thu hồi {$revokedCount} ca trực sắp tới để Admin phân công Quản trò khác."
+            : 'Cập nhật thông tin người dùng thành công';
+
         return Response::success([
             'user' => $updated,
-        ], 'Cập nhật thông tin người dùng thành công');
+            'revoked_dm_shifts' => $revokedCount,
+        ], $respMsg);
     }
 
     /**
@@ -182,8 +202,24 @@ class AdminUserController
         }
 
         // Chống tự giáng chức Admin của chính mình nếu không còn admin nào khác
-        if ((int) $auth['id'] === $targetUserId && strtoupper((string) $role['code']) !== 'ADMIN') {
+        $newRoleUpper = strtoupper((string) $role['code']);
+        if ((int) $auth['id'] === $targetUserId && $newRoleUpper !== 'ADMIN') {
             return Response::fail('Admin không thể tự tước quyền Quản trị viên của chính mình', 'CANNOT_DEMOTE_SELF', 400);
+        }
+
+        // Nếu hạ quyền hoặc đổi vai trò của Quản trò sang vai trò khác: chặn nếu đang dẫn ca IN_PROGRESS, tự thu hồi ca sắp tới
+        $oldRoleUpper = strtoupper((string) ($user['role_code'] ?? ''));
+        $revokedDmShifts = 0;
+        if ($oldRoleUpper === 'DM' && $newRoleUpper !== 'DM') {
+            $runningShift = $this->findRunningDmSession($targetUserId);
+            if ($runningShift !== null) {
+                return Response::fail(
+                    "Quản trò này đang điều hành buổi chơi phòng #{$runningShift['game_room_id']}, không thể đổi vai trò lúc này. Vui lòng hoàn tất ca chơi trước.",
+                    'DM_HAS_ACTIVE_SESSION',
+                    409
+                );
+            }
+            $revokedDmShifts = $this->revokeUpcomingDmShifts($targetUserId, 'Tài khoản đã được chuyển khỏi vai trò Quản trò');
         }
 
         $this->userRepo->assignRole($targetUserId, (int) $role['id']);
@@ -193,7 +229,7 @@ class AdminUserController
             'ASSIGN_ROLE',
             'USER',
             $targetUserId,
-            ['role_id' => (int) $role['id'], 'role_code' => $role['code']]
+            ['role_id' => (int) $role['id'], 'role_code' => $role['code'], 'revoked_dm_shifts' => $revokedDmShifts]
         );
 
         $updated = $this->userRepo->findById($targetUserId);
@@ -201,10 +237,15 @@ class AdminUserController
             unset($updated['password_hash']);
         }
 
+        $roleMsg = $revokedDmShifts > 0
+            ? "Đã đổi vai trò thành công và tự động thu hồi {$revokedDmShifts} ca trực sắp tới để Admin phân công Quản trò khác."
+            : 'Gán vai trò cho người dùng thành công';
+
         return Response::success([
             'user' => $updated,
             'assigned_role' => $role,
-        ], 'Gán vai trò cho người dùng thành công');
+            'revoked_dm_shifts' => $revokedDmShifts,
+        ], $roleMsg);
     }
 
     /**
@@ -266,5 +307,65 @@ class AdminUserController
             $this->pdo->prepare('UPDATE `game_rooms` SET `confirmed_players` = GREATEST(1, `confirmed_players` - 1), `updated_at` = NOW() WHERE `id` = :rid')
                 ->execute([':rid' => $rId]);
         }
+    }
+
+    /**
+     * Kiểm tra Quản trò có đang điều hành ca chơi IN_PROGRESS hay không.
+     *
+     * @return array<string, mixed>|null
+     */
+    protected function findRunningDmSession(int $dmUserId): ?array
+    {
+        $stmt = $this->pdo->prepare(
+            "SELECT s.`id` AS `session_id`, s.`game_room_id`, gr.`title`
+             FROM `sessions` s
+             INNER JOIN `dm_assignments` da ON da.`id` = s.`dm_assignment_id`
+             INNER JOIN `game_rooms` gr ON gr.`id` = s.`game_room_id`
+             WHERE da.`dm_user_id` = :uid
+               AND da.`status` IN ('PENDING', 'ACCEPTED')
+               AND s.`status` = 'IN_PROGRESS'
+               AND gr.`status` NOT IN ('CANCELLED', 'COMPLETED', 'EXPIRED')
+             LIMIT 1"
+        );
+        $stmt->execute([':uid' => $dmUserId]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return $row !== false ? $row : null;
+    }
+
+    /**
+     * Thu hồi toàn bộ ca trực chưa chạy (PENDING/ACCEPTED) của Quản trò khi bị khóa hoặc hạ quyền.
+     */
+    protected function revokeUpcomingDmShifts(int $dmUserId, string $reason): int
+    {
+        $findStmt = $this->pdo->prepare(
+            "SELECT da.`id`, da.`game_room_id`
+             FROM `dm_assignments` da
+             INNER JOIN `game_rooms` gr ON gr.`id` = da.`game_room_id`
+             WHERE da.`dm_user_id` = :uid
+               AND da.`status` IN ('PENDING', 'ACCEPTED')
+               AND gr.`status` NOT IN ('CANCELLED', 'COMPLETED', 'EXPIRED', 'IN_PROGRESS')"
+        );
+        $findStmt->execute([':uid' => $dmUserId]);
+        $shifts = $findStmt->fetchAll(PDO::FETCH_ASSOC);
+        if (empty($shifts)) {
+            return 0;
+        }
+
+        $revStmt = $this->pdo->prepare(
+            "UPDATE `dm_assignments`
+             SET `status` = 'REVOKED', `reason` = :reason, `revoked_at` = NOW(), `updated_at` = NOW()
+             WHERE `id` = :id"
+        );
+        $resetRoomStmt = $this->pdo->prepare(
+            "UPDATE `game_rooms` SET `status` = 'SCHEDULED', `updated_at` = NOW()
+             WHERE `id` = :rid AND `status` = 'CONFIRMED'"
+        );
+
+        foreach ($shifts as $sh) {
+            $revStmt->execute([':reason' => $reason, ':id' => (int) $sh['id']]);
+            $resetRoomStmt->execute([':rid' => (int) $sh['game_room_id']]);
+        }
+
+        return count($shifts);
     }
 }

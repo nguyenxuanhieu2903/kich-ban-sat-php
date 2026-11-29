@@ -32,13 +32,29 @@ if (preg_match('#^/storage/uploads/student_cards/([a-zA-Z0-9._-]+)$#', $path, $c
         @session_start();
     }
     $sessionUserId = (int) ($_SESSION['user_id'] ?? 0);
-    $sessionRole = strtoupper((string) ($_SESSION['role_code'] ?? ''));
     if ($sessionUserId <= 0) {
         http_response_code(401);
         header('Content-Type: application/json; charset=utf-8');
         echo json_encode(['success' => false, 'message' => 'Yêu cầu đăng nhập để xem ảnh thẻ HSSV', 'error_code' => 'UNAUTHORIZED'], JSON_UNESCAPED_UNICODE);
         exit;
     }
+
+    // Đối chiếu trực tiếp trạng thái tài khoản & vai trò hiện tại trong MySQL (không tin dữ liệu phiên cũ)
+    $liveUser = null;
+    try {
+        $pdo = \App\Infrastructure\Database\DatabaseConnection::getInstance();
+        $userRepo = new \App\Features\Identity\Repositories\UserRepository($pdo);
+        $liveUser = $userRepo->findById($sessionUserId);
+    } catch (\Throwable) {
+        $liveUser = null;
+    }
+    if ($liveUser === null || strtoupper((string) ($liveUser['status'] ?? '')) !== 'ACTIVE') {
+        http_response_code(403);
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode(['success' => false, 'message' => 'Tài khoản không hoạt động hoặc đã bị khóa', 'error_code' => 'FORBIDDEN'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    $sessionRole = strtoupper((string) ($liveUser['role_code'] ?? 'PLAYER'));
 
     $cardFileName = basename($cardMatch[1]);
     $isStaff = in_array($sessionRole, ['ADMIN', 'DM'], true);

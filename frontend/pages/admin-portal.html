@@ -662,8 +662,9 @@
 
                 <div class="dispatch-list">
                   ${filteredRooms.length ? filteredRooms.slice(0, 20).map((r) => {
-                    const isClosedRoom = r.status === 'CANCELLED' || r.status === 'COMPLETED';
+                    const isClosedRoom = r.status === 'CANCELLED' || r.status === 'COMPLETED' || r.status === 'EXPIRED';
                     const isInProgress = r.status === 'IN_PROGRESS';
+                    const isExpiredRoom = Boolean(r.is_expired) && !isClosedRoom && !isInProgress;
                     const dmOpts = Array.isArray(r.dm_options) && r.dm_options.length
                       ? r.dm_options
                       : dms.map((d) => ({ id: d.id, full_name: d.full_name || d.email, available: true, busy_reason: null, is_current: false }));
@@ -677,9 +678,9 @@
                     const maxP = Number(r.max_players ?? 8);
                     const hasEnoughPlayers = Boolean(r.has_enough_players ?? (curPlayers >= minP));
                     const [dmStText, dmStCls] = curDm ? dmStatusLabel(curDm.status) : ['Chưa gán Quản trò', 'v-badge-muted'];
-                    const canEditDispatch = !isClosedRoom && !isInProgress && hasEnoughPlayers;
+                    const canEditDispatch = !isClosedRoom && !isInProgress && !isExpiredRoom && hasEnoughPlayers;
                     const hasActiveDm = curDm && (curDm.status === 'PENDING' || curDm.status === 'ACCEPTED');
-                    const cardTone = isInProgress ? 'is-running' : isClosedRoom ? 'is-closed' : (r.status === 'CONFIRMED' ? 'is-ready' : '');
+                    const cardTone = isInProgress ? 'is-running' : (isClosedRoom || isExpiredRoom) ? 'is-closed' : (r.status === 'CONFIRMED' ? 'is-ready' : '');
 
                     return `
                       <article class="dispatch-card ${cardTone}">
@@ -694,7 +695,7 @@
                               <span style="color:${hasEnoughPlayers ? '#1A5936' : '#8B1E1E'};">Sĩ số: <strong>${curPlayers} / ${minP}–${maxP} người</strong> (${hasEnoughPlayers ? 'Đủ điều kiện' : `Thiếu ${Math.max(0, minP - curPlayers)} người`})</span>
                             </div>
                           </div>
-                          <span class="v-badge ${r.status === 'COMPLETED' || r.status === 'CONFIRMED' ? 'v-badge-green' : r.status === 'CANCELLED' || r.status === 'IN_PROGRESS' ? 'v-badge-crimson' : 'v-badge-gold'}">${escapeHtml(formatRoomStatus(r.status))}</span>
+                          <span class="v-badge ${isExpiredRoom ? 'v-badge-crimson' : r.status === 'COMPLETED' || r.status === 'CONFIRMED' ? 'v-badge-green' : r.status === 'CANCELLED' || r.status === 'IN_PROGRESS' ? 'v-badge-crimson' : 'v-badge-gold'}">${escapeHtml(isExpiredRoom ? 'Đã quá giờ hẹn' : formatRoomStatus(r.status))}</span>
                         </div>
 
                         <div class="dispatch-card-body">
@@ -746,6 +747,14 @@
                                 ${hasActiveDm ? `<button class="btn btn-ghost btn-sm" data-revoke-dm="${r.id}">Thu hồi Quản trò</button>` : ''}
                                 <button class="btn btn-ghost btn-sm" data-disband="${r.id}">Giải tán</button>
                                 <button class="btn btn-gold btn-sm" data-save-dispatch="${r.id}">Lưu điều phối</button>
+                              </div>
+                            ` : isExpiredRoom ? `
+                              <div class="dispatch-lock-note">
+                                Khung giờ của phòng chơi này <strong>đã quá hạn</strong>, không thể gán thêm Quản trò hoặc phòng vật lý. Bạn có thể giải tán phòng để dọn lịch.
+                              </div>
+                              <div class="dispatch-actions-row">
+                                <a href="./room-detail.html?id=${encodeURIComponent(r.id)}" class="btn btn-ghost btn-sm">Chi tiết phòng</a>
+                                <button class="btn btn-ghost btn-sm" data-disband="${r.id}">Giải tán phòng</button>
                               </div>
                             ` : !isClosedRoom && !isInProgress ? `
                               <div class="dispatch-lock-note">
@@ -1296,7 +1305,8 @@
                       </td>
                       <td>
                         ${isPlayerAcc ? `
-                          <span class="v-badge ${u.student_verified ? 'v-badge-green' : u.student_card_status === 'PENDING' ? 'v-badge-gold' : 'v-badge-muted'}">${u.student_verified ? 'ĐÃ DUYỆT' : u.student_card_status === 'PENDING' ? 'CHỜ DUYỆT' : 'CHƯA NỘP'}</span>
+                          <span class="v-badge ${u.student_verified ? 'v-badge-green' : u.student_card_status === 'PENDING' ? 'v-badge-gold' : u.student_card_status === 'REJECTED' ? 'v-badge-crimson' : 'v-badge-muted'}">${u.student_verified ? 'ĐÃ DUYỆT' : u.student_card_status === 'PENDING' ? 'CHỜ DUYỆT' : u.student_card_status === 'REJECTED' ? 'BỊ TỪ CHỐI' : 'CHƯA NỘP'}</span>
+                          ${u.student_card_status === 'REJECTED' && u.student_reject_reason ? `<div class="text-muted" style="font-size:0.74rem;margin-top:3px;">Lý do: ${escapeHtml(u.student_reject_reason)}</div>` : ''}
                           ${u.student_card_url ? `<div style="margin-top:4px;"><button type="button" class="btn btn-ghost btn-sm" data-view-card="${escapeHtml(u.student_card_url)}" data-view-card-name="${escapeHtml(u.full_name || u.email || '')}" style="padding:2px 8px;font-size:0.73rem;">Xem ảnh thẻ</button></div>` : ''}
                         ` : `<span class="text-muted" style="font-size:0.82rem;">Nội bộ (${escapeHtml(roleViLabel(roleCode))})</span>`}
                       </td>
@@ -1324,12 +1334,26 @@
           panel.querySelectorAll('[data-role-save]').forEach((b) => b.addEventListener('click', async () => {
             const uid = b.getAttribute('data-role-save');
             const role = panel.querySelector(`[data-role-sel="${uid}"]`).value;
-            try { await api.put(`/admin/users/${uid}/role`, { role_code: role, role }); showToast(`Đã đổi vai trò tài khoản #${uid} sang ${roleViLabel(role)}.`); render(); } catch (e) { showToast(e.message); }
+            try {
+              const res = await api.put(`/admin/users/${uid}/role`, { role_code: role, role });
+              const revCnt = Number(res?.revoked_dm_shifts || 0);
+              showToast(revCnt > 0
+                ? `Đã đổi vai trò tài khoản #${uid} sang ${roleViLabel(role)} và tự động thu hồi ${revCnt} ca trực sắp tới.`
+                : `Đã đổi vai trò tài khoản #${uid} sang ${roleViLabel(role)}.`);
+              render();
+            } catch (e) { showToast(e.message); }
           }));
           panel.querySelectorAll('[data-status-toggle]').forEach((b) => b.addEventListener('click', async () => {
             const uid = b.getAttribute('data-status-toggle');
             const nextStatus = b.getAttribute('data-next-status');
-            try { await api.patch(`/admin/users/${uid}`, { status: nextStatus }); showToast(`Đã cập nhật tài khoản #${uid} sang trạng thái ${nextStatus === 'ACTIVE' ? 'Đang hoạt động' : 'Đã khóa'}.`); render(); } catch (e) { showToast(e.message); }
+            try {
+              const res = await api.patch(`/admin/users/${uid}`, { status: nextStatus });
+              const revCnt = Number(res?.revoked_dm_shifts || 0);
+              showToast(revCnt > 0
+                ? `Đã khóa tài khoản #${uid} và tự động thu hồi ${revCnt} ca trực sắp tới.`
+                : `Đã cập nhật tài khoản #${uid} sang trạng thái ${nextStatus === 'ACTIVE' ? 'Đang hoạt động' : 'Đã khóa'}.`);
+              render();
+            } catch (e) { showToast(e.message); }
           }));
         } else {
           const auditParams = new URLSearchParams({ per_page: '40' });

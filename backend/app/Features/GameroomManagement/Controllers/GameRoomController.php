@@ -43,6 +43,9 @@ class GameRoomController
             return Response::fail('Vui lòng đăng nhập để xem danh sách phòng đang tuyển', 'UNAUTHORIZED', 401);
         }
 
+        // Tự động đóng các phòng FORMING đã qua khung giờ dự kiến để không còn hiện phòng quá hạn trên Sảnh
+        $this->expirePastFormingRooms();
+
         $gameId = $request->query('game_id') !== null ? (int) $request->query('game_id') : null;
         $statusRaw = $request->query('status');
         $status = ($statusRaw !== null && trim((string) $statusRaw) !== '') ? strtoupper(trim((string) $statusRaw)) : 'FORMING';
@@ -377,7 +380,7 @@ class GameRoomController
             $targetTimeSlot = null;
         }
 
-        // Validate server-side cho khung giờ dự kiến (không đặt quá khứ và phải trong giờ mở cửa 09:00 - 21:00)
+        // Validate server-side cho khung giờ dự kiến (không đặt quá khứ, trong giờ mở cửa 09:00 - 21:00, không trùng lịch cá nhân)
         if ($targetTimeSlot !== null) {
             $slotTs = strtotime($targetTimeSlot);
             if ($slotTs === false) {
@@ -389,6 +392,23 @@ class GameRoomController
             $slotMinutesOfDay = ((int) date('H', $slotTs)) * 60 + ((int) date('i', $slotTs));
             if ($slotMinutesOfDay < (9 * 60) || $slotMinutesOfDay > (21 * 60)) {
                 return Response::fail('Giờ bắt đầu ca chơi phải nằm trong khung giờ mở cửa từ 09:00 đến 21:00', 'VALIDATION_ERROR', 422);
+            }
+
+            // Ràng buộc formation_deadline_at không vượt quá thời điểm diễn ra dự kiến
+            $deadlineTs = strtotime($deadline);
+            if ($deadlineTs === false || $deadlineTs > $slotTs) {
+                $deadline = date('Y-m-d H:i:s', $slotTs);
+            }
+
+            // Chặn người chơi tạo 2 phòng trùng khung giờ với lịch chơi/phòng ghép hiện có của chính mình
+            $durMins = max(60, (int) ($game['duration_minutes'] ?? 210));
+            $conflictRoomId = $this->findPlayerScheduleConflict($userId, $slotTs, $slotTs + $durMins * 60, 0);
+            if ($conflictRoomId !== null) {
+                return Response::fail(
+                    "Bạn đã có lịch tham gia phòng #{$conflictRoomId} trùng khung giờ này, không thể tạo thêm phòng trùng giờ.",
+                    'PLAYER_SCHEDULE_CONFLICT',
+                    409
+                );
             }
         }
 
@@ -463,9 +483,18 @@ class GameRoomController
         $userId = (int) $auth['id'];
 
         $roomId = (int) $id;
+        $this->performLazyExpirationCheck($roomId);
         $room = $this->roomRepo->findById($roomId);
         if ($room === null) {
             return Response::fail('Phòng chơi không tồn tại', 'ROOM_NOT_FOUND', 404);
+        }
+
+        // Chặn tham gia nếu khung giờ dự kiến của phòng đã trôi qua
+        if (!empty($room['target_time_slot'])) {
+            $roomSlotTs = strtotime((string) $room['target_time_slot']);
+            if ($roomSlotTs !== false && $roomSlotTs <= time() && strtoupper((string) ($room['status'] ?? '')) === 'FORMING') {
+                return Response::fail('Phòng chơi này đã quá thời gian dự kiến, không thể tham gia', 'ROOM_SLOT_EXPIRED', 422);
+            }
         }
 
         $isReplacementOpen = ($room['replacement_status'] ?? '') === 'OPEN';
@@ -512,33 +541,17 @@ class GameRoomController
             }
         }
 
-        // 2. Chống trùng lịch ca chơi: Kiểm tra xem người chơi đã có ca chơi khác trùng khung giờ không
-        $roomSessStmt = $this->pdo->prepare(
-            'SELECT `start_at`, `end_at` FROM `sessions`
-             WHERE `game_room_id` = :rid AND `status` IN (\'SCHEDULED\', \'IN_PROGRESS\')
-             LIMIT 1'
-        );
-        $roomSessStmt->bindValue(':rid', $roomId, PDO::PARAM_INT);
-        $roomSessStmt->execute();
-        $roomSess = $roomSessStmt->fetch(PDO::FETCH_ASSOC);
-
-        if ($roomSess) {
-            $conflictStmt = $this->pdo->prepare(
-                'SELECT s.`id` FROM `sessions` s
-                 INNER JOIN `game_rooms` gr ON gr.`id` = s.`game_room_id`
-                 INNER JOIN `room_participants` rp ON rp.`game_room_id` = gr.`id`
-                 WHERE rp.`user_id` = :uid
-                   AND rp.`status` IN (\'PENDING_DEPOSIT\', \'DEPOSITED\')
-                   AND s.`status` IN (\'SCHEDULED\', \'IN_PROGRESS\')
-                   AND s.`start_at` < :end_at AND s.`end_at` > :start_at
-                 LIMIT 1'
-            );
-            $conflictStmt->bindValue(':uid', $userId, PDO::PARAM_INT);
-            $conflictStmt->bindValue(':start_at', $roomSess['start_at'], PDO::PARAM_STR);
-            $conflictStmt->bindValue(':end_at', $roomSess['end_at'], PDO::PARAM_STR);
-            $conflictStmt->execute();
-            if ($conflictStmt->fetchColumn() !== false) {
-                return Response::fail('Bạn đã có một ca chơi khác đã xác nhận trong cùng khung giờ này', 'PLAYER_SCHEDULE_CONFLICT', 409);
+        // 2. Chống trùng lịch ca chơi: Kiểm tra cả sessions lẫn phòng FORMING (target_time_slot / schedule_proposals)
+        $targetWindow = $this->resolveRoomTimeWindow($roomId, $room);
+        if ($targetWindow !== null) {
+            [$winStart, $winEnd] = $targetWindow;
+            $conflictRoomId = $this->findPlayerScheduleConflict($userId, $winStart, $winEnd, $roomId);
+            if ($conflictRoomId !== null) {
+                return Response::fail(
+                    "Bạn đã tham gia phòng #{$conflictRoomId} trùng khung giờ này, không thể tham gia 2 phòng cùng lúc.",
+                    'PLAYER_SCHEDULE_CONFLICT',
+                    409
+                );
             }
         }
 
@@ -735,8 +748,21 @@ class GameRoomController
 
         $partId = (int) $part['id'];
 
-        if (in_array($room['status'], ['CANCELLED', 'COMPLETED', 'EXPIRED'], true)) {
+        $roomStatusUpper = strtoupper((string) ($room['status'] ?? ''));
+        if ($roomStatusUpper === 'IN_PROGRESS') {
+            return Response::fail('Buổi chơi đang diễn ra, không thể hủy hoặc rời phòng giữa chừng', 'SESSION_IN_PROGRESS', 409);
+        }
+        if (in_array($roomStatusUpper, ['CANCELLED', 'COMPLETED', 'EXPIRED'], true)) {
             return Response::fail('Phòng chơi đã kết thúc hoặc bị hủy, không thể rời phòng', 'INVALID_ROOM_STATUS', 400);
+        }
+        $liveSessChk = $this->pdo->prepare("SELECT `status` FROM `sessions` WHERE `game_room_id` = :rid ORDER BY `id` DESC LIMIT 1");
+        $liveSessChk->execute([':rid' => $roomId]);
+        $liveSessSt = strtoupper((string) ($liveSessChk->fetchColumn() ?: ''));
+        if ($liveSessSt === 'IN_PROGRESS') {
+            return Response::fail('Buổi chơi đang diễn ra, không thể hủy hoặc rời phòng giữa chừng', 'SESSION_IN_PROGRESS', 409);
+        }
+        if ($liveSessSt === 'COMPLETED') {
+            return Response::fail('Buổi chơi đã hoàn tất, không thể rời phòng', 'INVALID_ROOM_STATUS', 400);
         }
 
         if ($room['status'] === 'FORMING') {
@@ -774,10 +800,17 @@ class GameRoomController
                     $upHost->bindValue(':room_id', $roomId, PDO::PARAM_INT);
                     $upHost->execute();
                 } else {
-                    // Không còn thành viên nào trong phòng -> Hủy giải tán phòng
-                    $disbandStmt = $this->pdo->prepare('UPDATE `game_rooms` SET `status` = \'CANCELLED\', `cancel_reason` = \'Chủ phòng rời và không còn thành viên nào trong phòng\', `cancelled_at` = NOW() WHERE `id` = :room_id');
+                    // Không còn thành viên nào trong phòng -> Hủy giải tán phòng, đồng thời thu hồi DM và đóng đề xuất lịch
+                    $disbandStmt = $this->pdo->prepare('UPDATE `game_rooms` SET `status` = \'CANCELLED\', `cancel_reason` = \'Chủ phòng rời và không còn thành viên nào trong phòng\', `cancelled_at` = NOW(), `updated_at` = NOW() WHERE `id` = :room_id');
                     $disbandStmt->bindValue(':room_id', $roomId, PDO::PARAM_INT);
                     $disbandStmt->execute();
+                    $this->pdo->prepare(
+                        "UPDATE `dm_assignments` SET `status` = 'REVOKED', `reason` = 'Phòng giải tán do không còn thành viên', `revoked_at` = NOW(), `updated_at` = NOW()
+                         WHERE `game_room_id` = :rid AND `status` IN ('PENDING', 'ACCEPTED')"
+                    )->execute([':rid' => $roomId]);
+                    $this->pdo->prepare(
+                        "UPDATE `schedule_proposals` SET `status` = 'CANCELLED' WHERE `game_room_id` = :rid AND `status` = 'PROPOSED'"
+                    )->execute([':rid' => $roomId]);
                 }
             }
 
@@ -907,17 +940,28 @@ class GameRoomController
                 $upRoom->execute();
             }
 
-            // 3. Kiểm tra quá hạn gom đội nếu phòng FORMING (dùng RoomSeatHelper để tính chính xác nhóm đặt nhiều ghế)
+            // 3. Kiểm tra quá hạn gom đội hoặc quá giờ hẹn dự kiến nếu phòng FORMING (dùng RoomSeatHelper)
             $roomStmt = $this->pdo->prepare(
-                'SELECT `creator_id`, `status`, `min_players`, `max_players`, `total_players`, `formation_deadline_at`, `price_details`
+                'SELECT `creator_id`, `status`, `min_players`, `max_players`, `total_players`, `target_time_slot`, `formation_deadline_at`, `price_details`
                  FROM `game_rooms` WHERE `id` = :id'
             );
             $roomStmt->bindValue(':id', $roomId, PDO::PARAM_INT);
             $roomStmt->execute();
             $rData = $roomStmt->fetch(PDO::FETCH_ASSOC);
 
-            if ($rData && $rData['status'] === 'FORMING' && !empty($rData['formation_deadline_at'])) {
-                if (strtotime((string) $rData['formation_deadline_at']) <= time()) {
+            if ($rData && $rData['status'] === 'FORMING') {
+                $slotPassed = !empty($rData['target_time_slot'])
+                    && strtotime((string) $rData['target_time_slot']) !== false
+                    && strtotime((string) $rData['target_time_slot']) <= time();
+                $deadlinePassed = !empty($rData['formation_deadline_at'])
+                    && strtotime((string) $rData['formation_deadline_at']) <= time();
+
+                $shouldCancel = false;
+                $cancelReason = 'Quá hạn gom đủ người chơi';
+                if ($slotPassed) {
+                    $shouldCancel = true;
+                    $cancelReason = 'Đã quá khung giờ dự kiến khi phòng vẫn đang ghép đội';
+                } elseif ($deadlinePassed) {
                     $cntStmt = $this->pdo->prepare(
                         'SELECT `user_id` FROM `room_participants`
                          WHERE `game_room_id` = :id AND `status` IN (\'PENDING_DEPOSIT\', \'DEPOSITED\', \'LEAVE_REQUESTED\')'
@@ -928,18 +972,163 @@ class GameRoomController
                     $occupiedSeats = (int) \App\Shared\Services\RoomSeatHelper::computeSeats($rData, $activeUids)['occupied_seats'];
 
                     if ($occupiedSeats < (int) $rData['min_players']) {
-                        $upExp = $this->pdo->prepare(
-                            'UPDATE `game_rooms`
-                             SET `status` = \'CANCELLED\', `cancelled_at` = NOW(), `cancel_reason` = \'Quá hạn gom đủ người chơi\', `updated_at` = NOW()
-                             WHERE `id` = :id AND `status` = \'FORMING\''
-                        );
-                        $upExp->bindValue(':id', $roomId, PDO::PARAM_INT);
-                        $upExp->execute();
+                        $shouldCancel = true;
                     }
+                }
+
+                if ($shouldCancel) {
+                    $upExp = $this->pdo->prepare(
+                        'UPDATE `game_rooms`
+                         SET `status` = \'CANCELLED\', `cancelled_at` = NOW(), `cancel_reason` = :reason, `updated_at` = NOW()
+                         WHERE `id` = :id AND `status` = \'FORMING\''
+                    );
+                    $upExp->bindValue(':reason', $cancelReason, PDO::PARAM_STR);
+                    $upExp->bindValue(':id', $roomId, PDO::PARAM_INT);
+                    $upExp->execute();
+                    $this->pdo->prepare(
+                        "UPDATE `dm_assignments` SET `status` = 'REVOKED', `reason` = :reason, `revoked_at` = NOW(), `updated_at` = NOW()
+                         WHERE `game_room_id` = :id AND `status` IN ('PENDING', 'ACCEPTED')"
+                    )->execute([':reason' => $cancelReason, ':id' => $roomId]);
+                    $this->pdo->prepare(
+                        "UPDATE `schedule_proposals` SET `status` = 'CANCELLED' WHERE `game_room_id` = :id AND `status` = 'PROPOSED'"
+                    )->execute([':id' => $roomId]);
                 }
             }
         } catch (\Throwable $e) {
             // Lazy check never breaks primary read flow
         }
+    }
+
+    /**
+     * Tự động đóng các phòng FORMING đã qua khung giờ dự kiến (target_time_slot <= NOW()) khi tải Sảnh chờ.
+     */
+    protected function expirePastFormingRooms(): void
+    {
+        try {
+            $stmt = $this->pdo->query(
+                "SELECT `id`, `target_time_slot` FROM `game_rooms`
+                 WHERE `status` = 'FORMING' AND `target_time_slot` IS NOT NULL AND TRIM(`target_time_slot`) != ''"
+            );
+            $rows = $stmt ? $stmt->fetchAll(PDO::FETCH_ASSOC) : [];
+            $now = time();
+            foreach ($rows as $row) {
+                $ts = strtotime((string) $row['target_time_slot']);
+                if ($ts !== false && $ts <= $now) {
+                    $rid = (int) $row['id'];
+                    $reason = 'Đã quá khung giờ dự kiến khi phòng vẫn đang ghép đội';
+                    $this->pdo->prepare(
+                        "UPDATE `game_rooms` SET `status` = 'CANCELLED', `cancelled_at` = NOW(), `cancel_reason` = :reason, `updated_at` = NOW()
+                         WHERE `id` = :rid AND `status` = 'FORMING'"
+                    )->execute([':reason' => $reason, ':rid' => $rid]);
+                    $this->pdo->prepare(
+                        "UPDATE `dm_assignments` SET `status` = 'REVOKED', `reason` = :reason, `revoked_at` = NOW(), `updated_at` = NOW()
+                         WHERE `game_room_id` = :rid AND `status` IN ('PENDING', 'ACCEPTED')"
+                    )->execute([':reason' => $reason, ':rid' => $rid]);
+                    $this->pdo->prepare(
+                        "UPDATE `schedule_proposals` SET `status` = 'CANCELLED' WHERE `game_room_id` = :rid AND `status` = 'PROPOSED'"
+                    )->execute([':rid' => $rid]);
+                }
+            }
+        } catch (\Throwable) {
+            // Không gián đoạn luồng đọc sảnh
+        }
+    }
+
+    /**
+     * Xác định khung giờ [startTs, endTs] của một phòng chơi (sessions -> schedule_proposals -> target_time_slot).
+     *
+     * @param array<string, mixed> $room
+     * @return array{0: int, 1: int}|null
+     */
+    protected function resolveRoomTimeWindow(int $roomId, array $room): ?array
+    {
+        $durStmt = $this->pdo->prepare('SELECT COALESCE(`duration_minutes`, 210) FROM `games` WHERE `id` = :gid LIMIT 1');
+        $durStmt->execute([':gid' => (int) ($room['game_id'] ?? 0)]);
+        $durMins = max(60, (int) ($durStmt->fetchColumn() ?: 210));
+
+        $sStmt = $this->pdo->prepare(
+            "SELECT `start_at`, `end_at` FROM `sessions`
+             WHERE `game_room_id` = :rid AND `status` IN ('SCHEDULED', 'IN_PROGRESS')
+             ORDER BY `id` DESC LIMIT 1"
+        );
+        $sStmt->execute([':rid' => $roomId]);
+        $sess = $sStmt->fetch(PDO::FETCH_ASSOC);
+        if ($sess !== false && !empty($sess['start_at']) && strtotime((string) $sess['start_at']) !== false) {
+            $s = strtotime((string) $sess['start_at']);
+            $e = !empty($sess['end_at']) && strtotime((string) $sess['end_at']) !== false
+                ? strtotime((string) $sess['end_at'])
+                : ($s + $durMins * 60);
+            return [$s, max($e, $s + 60)];
+        }
+
+        $pStmt = $this->pdo->prepare(
+            "SELECT `proposed_start_at`, `proposed_end_at` FROM `schedule_proposals`
+             WHERE `game_room_id` = :rid AND `status` IN ('PROPOSED', 'CONFIRMED')
+             ORDER BY `id` DESC LIMIT 1"
+        );
+        $pStmt->execute([':rid' => $roomId]);
+        $prop = $pStmt->fetch(PDO::FETCH_ASSOC);
+        if ($prop !== false && !empty($prop['proposed_start_at']) && strtotime((string) $prop['proposed_start_at']) !== false) {
+            $s = strtotime((string) $prop['proposed_start_at']);
+            $e = !empty($prop['proposed_end_at']) && strtotime((string) $prop['proposed_end_at']) !== false
+                ? strtotime((string) $prop['proposed_end_at'])
+                : ($s + $durMins * 60);
+            return [$s, max($e, $s + 60)];
+        }
+
+        if (!empty($room['target_time_slot'])) {
+            $s = strtotime((string) $room['target_time_slot']);
+            if ($s !== false) {
+                return [$s, $s + $durMins * 60];
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Tìm phòng chơi khác mà người chơi đang tham gia bị trùng khung giờ [winStart, winEnd].
+     */
+    protected function findPlayerScheduleConflict(int $userId, int $winStart, int $winEnd, int $excludeRoomId): ?int
+    {
+        $stmt = $this->pdo->prepare(
+            "SELECT gr.`id`, gr.`target_time_slot`, COALESCE(g.`duration_minutes`, 210) AS `duration_minutes`,
+                    (SELECT s.`start_at` FROM `sessions` s WHERE s.`game_room_id` = gr.`id` AND s.`status` IN ('SCHEDULED', 'IN_PROGRESS') ORDER BY s.`id` DESC LIMIT 1) AS `sess_start`,
+                    (SELECT s.`end_at` FROM `sessions` s WHERE s.`game_room_id` = gr.`id` AND s.`status` IN ('SCHEDULED', 'IN_PROGRESS') ORDER BY s.`id` DESC LIMIT 1) AS `sess_end`,
+                    (SELECT sp.`proposed_start_at` FROM `schedule_proposals` sp WHERE sp.`game_room_id` = gr.`id` AND sp.`status` IN ('PROPOSED', 'CONFIRMED') ORDER BY sp.`id` DESC LIMIT 1) AS `prop_start`,
+                    (SELECT sp.`proposed_end_at` FROM `schedule_proposals` sp WHERE sp.`game_room_id` = gr.`id` AND sp.`status` IN ('PROPOSED', 'CONFIRMED') ORDER BY sp.`id` DESC LIMIT 1) AS `prop_end`
+             FROM `room_participants` rp
+             INNER JOIN `game_rooms` gr ON gr.`id` = rp.`game_room_id`
+             INNER JOIN `games` g ON g.`id` = gr.`game_id`
+             WHERE rp.`user_id` = :uid
+               AND rp.`status` IN ('PENDING_DEPOSIT', 'DEPOSITED')
+               AND gr.`id` != :ex_rid
+               AND gr.`status` NOT IN ('CANCELLED', 'COMPLETED', 'EXPIRED')"
+        );
+        $stmt->execute([':uid' => $userId, ':ex_rid' => $excludeRoomId]);
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $durMins = max(60, (int) ($row['duration_minutes'] ?? 210));
+            $os = false;
+            $oe = false;
+            if (!empty($row['sess_start']) && strtotime((string) $row['sess_start']) !== false) {
+                $os = strtotime((string) $row['sess_start']);
+                $oe = !empty($row['sess_end']) && strtotime((string) $row['sess_end']) !== false
+                    ? strtotime((string) $row['sess_end'])
+                    : ($os + $durMins * 60);
+            } elseif (!empty($row['prop_start']) && strtotime((string) $row['prop_start']) !== false) {
+                $os = strtotime((string) $row['prop_start']);
+                $oe = !empty($row['prop_end']) && strtotime((string) $row['prop_end']) !== false
+                    ? strtotime((string) $row['prop_end'])
+                    : ($os + $durMins * 60);
+            } elseif (!empty($row['target_time_slot']) && strtotime((string) $row['target_time_slot']) !== false) {
+                $os = strtotime((string) $row['target_time_slot']);
+                $oe = $os + $durMins * 60;
+            }
+            if ($os !== false && $oe !== false && $winStart < $oe && $winEnd > $os) {
+                return (int) $row['id'];
+            }
+        }
+
+        return null;
     }
 }

@@ -198,6 +198,7 @@ class DMRepository extends BaseRepository
                     $partsByRoom[(int) $prRow['game_room_id']][] = (int) $prRow['user_id'];
                 }
 
+                $nowTs = time();
                 foreach ($rows as &$row) {
                     $rid = (int) $row['game_room_id'];
                     $activeUids = $partsByRoom[$rid] ?? [];
@@ -206,12 +207,56 @@ class DMRepository extends BaseRepository
                     $minP = max(1, (int) ($row['min_players'] ?? 1));
                     $maxP = max($minP, (int) ($row['max_players'] ?? $minP));
 
+                    $sessStUpper = strtoupper((string) ($row['session_status'] ?? ''));
+                    $roomStUpper = strtoupper((string) ($row['room_status'] ?? ''));
+                    $assignStUpper = strtoupper((string) ($row['status'] ?? ''));
+                    $isClosed = in_array($sessStUpper, ['COMPLETED', 'CANCELLED'], true)
+                        || in_array($roomStUpper, ['COMPLETED', 'CANCELLED', 'EXPIRED'], true)
+                        || in_array($assignStUpper, ['REJECTED', 'REVOKED'], true);
+                    $isRunning = !$isClosed && ($sessStUpper === 'IN_PROGRESS' || $roomStUpper === 'IN_PROGRESS');
+
+                    $rawStart = trim((string) ($row['start_at'] ?? $row['target_time_slot'] ?? ''));
+                    $startTs = $rawStart !== '' ? strtotime($rawStart) : false;
+                    $durMins = max(60, (int) ($row['duration_minutes'] ?? 210));
+                    $endTs = !empty($row['end_at']) && strtotime((string) $row['end_at']) !== false
+                        ? strtotime((string) $row['end_at'])
+                        : ($startTs !== false ? ($startTs + $durMins * 60) : false);
+                    $isExpired = !$isClosed && !$isRunning && $startTs !== false
+                        && ($startTs < ($nowTs - 3600) || ($endTs !== false && $endTs <= $nowTs));
+
                     $row['current_players'] = $occupiedSeats;
                     $row['min_players'] = $minP;
                     $row['max_players'] = $maxP;
                     $row['has_enough_players'] = $occupiedSeats >= $minP;
-                    $row['gameplay_finished'] = strtoupper((string) ($row['session_status'] ?? '')) === 'IN_PROGRESS' && !empty($row['completed_at']);
+                    $row['gameplay_finished'] = $sessStUpper === 'IN_PROGRESS' && !empty($row['completed_at']);
+                    $row['is_expired'] = $isExpired;
+                    $row['_sort_ts'] = $startTs !== false ? $startTs : PHP_INT_MAX;
+                    $row['_sort_group'] = $isRunning ? 0
+                        : (!$isClosed && !$isExpired && $assignStUpper === 'PENDING' ? 1
+                        : (!$isClosed && !$isExpired && $assignStUpper === 'ACCEPTED' ? 2
+                        : ($isExpired ? 3 : 4)));
                     unset($row['price_details']);
+                }
+                unset($row);
+
+                // Sắp xếp khoa học: Đang diễn ra -> Chờ xác nhận (gần nhất trước) -> Đã nhận sắp tới (gần nhất trước) -> Quá hạn -> Đã đóng
+                usort($rows, static function (array $a, array $b): int {
+                    if ($a['_sort_group'] !== $b['_sort_group']) {
+                        return $a['_sort_group'] <=> $b['_sort_group'];
+                    }
+                    if ($a['_sort_group'] === 1 || $a['_sort_group'] === 2) {
+                        if ($a['_sort_ts'] !== $b['_sort_ts']) {
+                            return $a['_sort_ts'] <=> $b['_sort_ts'];
+                        }
+                    } elseif ($a['_sort_group'] === 3) {
+                        if ($a['_sort_ts'] !== $b['_sort_ts']) {
+                            return $b['_sort_ts'] <=> $a['_sort_ts'];
+                        }
+                    }
+                    return (int) $b['id'] <=> (int) $a['id'];
+                });
+                foreach ($rows as &$row) {
+                    unset($row['_sort_ts'], $row['_sort_group']);
                 }
                 unset($row);
             }

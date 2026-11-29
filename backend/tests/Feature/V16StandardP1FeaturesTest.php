@@ -111,6 +111,8 @@ class V16StandardP1FeaturesTest extends TestCase
         $this->pdo->exec("INSERT INTO `dm_assignments` (`game_room_id`, `dm_user_id`, `assigned_by`, `status`, `assigned_at`, `created_at`, `updated_at`) VALUES ({$roomId}, 2, 1, 'ACCEPTED', NOW(), NOW(), NOW())");
         $assignId = (int) $this->pdo->lastInsertId();
 
+        $this->pdo->exec("INSERT INTO `room_participants` (`game_room_id`, `user_id`, `status`, `joined_at`, `created_at`, `updated_at`) VALUES ({$roomId}, 8, 'DEPOSITED', NOW(), NOW(), NOW())");
+
         $this->pdo->exec("INSERT INTO `sessions` (`game_room_id`, `schedule_proposal_id`, `dm_assignment_id`, `venue_id`, `physical_room_id`, `start_at`, `end_at`, `status`, `created_at`, `updated_at`) VALUES ({$roomId}, {$propId}, {$assignId}, 1, 1, NOW(), DATE_ADD(NOW(), INTERVAL 4 HOUR), 'IN_PROGRESS', NOW(), NOW())");
         $sessId = (int) $this->pdo->lastInsertId();
 
@@ -119,7 +121,7 @@ class V16StandardP1FeaturesTest extends TestCase
             path: "/api/dm/sessions/{$sessId}/no-show",
             queryParams: [],
             bodyParams: [
-                'absent_user_ids' => [99999], // 1 người vắng mặt
+                'absent_user_ids' => [8], // 1 thành viên thật vắng mặt
             ],
             headers: [
                 'Authorization' => 'Bearer 2',
@@ -250,5 +252,53 @@ class V16StandardP1FeaturesTest extends TestCase
         $this->assertSame(5, (int) $data['data']['seats']);
         $this->assertSame(250000, (int) $data['data']['amount']); // 5 * 50k = 250k
         $this->assertSame('DEPOSITED', $data['data']['status']);
+    }
+
+    public function testDMCannotStartSecondSessionWhileAnotherIsInProgress(): void
+    {
+        // Dọn các session IN_PROGRESS cũ (nếu có từ test trước) của DM 4 và phòng vật lý #1 để cô lập bài kiểm thử
+        $this->pdo->exec("UPDATE `sessions` SET `status` = 'COMPLETED' WHERE `physical_room_id` = 1 AND `status` = 'IN_PROGRESS'");
+        $this->pdo->exec("UPDATE `sessions` s INNER JOIN `dm_assignments` da ON da.`id` = s.`dm_assignment_id` SET s.`status` = 'COMPLETED' WHERE da.`dm_user_id` = 4 AND s.`status` = 'IN_PROGRESS'");
+
+        $pd = json_encode(['participant_seats' => ['7' => 4]]);
+        $createPair = function (string $title, string $start, string $end) use ($pd): array {
+            $st = $this->pdo->prepare("INSERT INTO `game_rooms` (`game_id`, `game_configuration_id`, `creator_id`, `title`, `min_players`, `max_players`, `total_players`, `status`, `price_details`, `formation_deadline_at`, `created_at`, `updated_at`) VALUES (1, 1, 7, :t, 4, 8, 4, 'CONFIRMED', :pd, DATE_ADD(NOW(), INTERVAL 3 DAY), NOW(), NOW())");
+            $st->execute([':t' => $title, ':pd' => $pd]);
+            $rid = (int) $this->pdo->lastInsertId();
+            $this->pdo->exec("INSERT INTO `room_participants` (`game_room_id`, `user_id`, `status`, `joined_at`, `created_at`, `updated_at`) VALUES ({$rid}, 7, 'DEPOSITED', NOW(), NOW(), NOW())");
+            $this->pdo->exec("INSERT INTO `schedule_proposals` (`game_room_id`, `proposed_by`, `proposed_start_at`, `proposed_end_at`, `status`, `expires_at`, `created_at`) VALUES ({$rid}, 7, '{$start}', '{$end}', 'CONFIRMED', DATE_ADD(NOW(), INTERVAL 1 DAY), NOW())");
+            $pid = (int) $this->pdo->lastInsertId();
+            $this->pdo->exec("INSERT INTO `dm_assignments` (`game_room_id`, `dm_user_id`, `assigned_by`, `status`, `assigned_at`, `created_at`, `updated_at`) VALUES ({$rid}, 4, 1, 'ACCEPTED', NOW(), NOW(), NOW())");
+            $daid = (int) $this->pdo->lastInsertId();
+            $this->pdo->exec("INSERT INTO `sessions` (`game_room_id`, `schedule_proposal_id`, `dm_assignment_id`, `venue_id`, `physical_room_id`, `start_at`, `end_at`, `status`, `created_at`, `updated_at`) VALUES ({$rid}, {$pid}, {$daid}, 1, 1, '{$start}', '{$end}', 'SCHEDULED', NOW(), NOW())");
+            $sid = (int) $this->pdo->lastInsertId();
+            return [$rid, $sid];
+        };
+
+        [, $sessA] = $createPair('Ca DM 14h00', '2026-12-21 14:00:00', '2026-12-21 18:00:00');
+        [, $sessB] = $createPair('Ca DM 14h30', '2026-12-21 14:30:00', '2026-12-21 18:30:00');
+
+        // 1. DM 4 bắt đầu ca A -> 200 OK
+        $startA = $this->app->dispatch(new Request('POST', "/api/v1/dm/sessions/{$sessA}/start", [], [], ['Authorization' => 'Bearer 4']));
+        $this->assertSame(200, $startA->getStatusCode());
+
+        // 2. DM 4 chưa hoàn tất ca A mà bấm bắt đầu ca B -> Chặn 409 DM_HAS_ACTIVE_SESSION
+        $startBBlocked = $this->app->dispatch(new Request('POST', "/api/v1/dm/sessions/{$sessB}/start", [], [], ['Authorization' => 'Bearer 4']));
+        $this->assertSame(409, $startBBlocked->getStatusCode());
+        $errData = json_decode($startBBlocked->getContent(), true);
+        $this->assertSame('DM_HAS_ACTIVE_SESSION', $errData['error']['code']);
+
+        // 3. DM 4 mới bấm Hoàn tất nội dung (Bước 1), chưa Tất toán (Bước 2) -> vẫn chặn 409
+        $compA = $this->app->dispatch(new Request('POST', "/api/v1/dm/sessions/{$sessA}/complete", [], [], ['Authorization' => 'Bearer 4']));
+        $this->assertSame(200, $compA->getStatusCode());
+        $startBStillBlocked = $this->app->dispatch(new Request('POST', "/api/v1/dm/sessions/{$sessB}/start", [], [], ['Authorization' => 'Bearer 4']));
+        $this->assertSame(409, $startBStillBlocked->getStatusCode());
+
+        // 4. DM 4 bấm Tất toán hoàn tất ca A (Bước 2 -> COMPLETED) -> Bây giờ được phép bắt đầu ca B (200 OK)
+        $settleA = $this->app->dispatch(new Request('POST', "/api/v1/dm/sessions/{$sessA}/settle", [], ['notes' => 'Hoàn tất ca A'], ['Authorization' => 'Bearer 4']));
+        $this->assertSame(200, $settleA->getStatusCode());
+
+        $startBAllowed = $this->app->dispatch(new Request('POST', "/api/v1/dm/sessions/{$sessB}/start", [], [], ['Authorization' => 'Bearer 4']));
+        $this->assertSame(200, $startBAllowed->getStatusCode());
     }
 }

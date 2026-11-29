@@ -46,12 +46,20 @@ class RoomSchedulingService
         bool $forceUnderMin = false
     ): array {
         $startAt = $this->parseDateTime($startAtRaw, 'Thời gian bắt đầu không hợp lệ');
+        $startTs = $startAt->getTimestamp();
+        if ($startTs < (time() - 300)) {
+            throw new RuntimeException('PAST_TIME_NOT_ALLOWED:Không thể xếp lịch chơi trong quá khứ', 422);
+        }
+        $slotMinutesOfDay = ((int) $startAt->format('H')) * 60 + ((int) $startAt->format('i'));
+        if ($slotMinutesOfDay < (9 * 60) || $slotMinutesOfDay > (21 * 60)) {
+            throw new RuntimeException('OUTSIDE_OPENING_HOURS:Giờ bắt đầu ca chơi phải nằm trong khung giờ mở cửa từ 09:00 đến 21:00', 422);
+        }
 
         $this->pdo->beginTransaction();
         try {
             // 1. Khóa bản ghi phòng chơi + cấu hình kịch bản
             $rStmt = $this->pdo->prepare(
-                'SELECT gr.`id`, gr.`game_id`, gr.`title`, gr.`status`,
+                'SELECT gr.`id`, gr.`game_id`, gr.`title`, gr.`status`, gr.`creator_id`, gr.`total_players`, gr.`price_details`,
                         g.`min_players`, g.`max_players`, g.`duration_minutes`, g.`name` AS `game_name`
                  FROM `game_rooms` gr
                  INNER JOIN `games` g ON g.`id` = gr.`game_id`
@@ -79,18 +87,19 @@ class RoomSchedulingService
                 throw new RuntimeException('INVALID_TIME_RANGE:Thời gian kết thúc phải sau thời gian bắt đầu', 422);
             }
 
-            // Lấy thành viên active
+            // Lấy thành viên active và tính tổng số ghế thực tế qua RoomSeatHelper
             $pStmt = $this->pdo->prepare(
                 'SELECT `id`, `user_id`, `status`
                  FROM `room_participants`
                  WHERE `game_room_id` = :rid
-                   AND `status` IN (\'PENDING_DEPOSIT\', \'DEPOSITED\', \'PAID\')
+                   AND `status` IN (\'PENDING_DEPOSIT\', \'DEPOSITED\', \'PAID\', \'LEAVE_REQUESTED\')
                  FOR UPDATE'
             );
             $pStmt->bindValue(':rid', $roomId, PDO::PARAM_INT);
             $pStmt->execute();
             $participants = $pStmt->fetchAll(PDO::FETCH_ASSOC);
-            $activeCount = count($participants);
+            $activeUids = array_map(static fn (array $p): int => (int) $p['user_id'], $participants);
+            $activeCount = (int) \App\Shared\Services\RoomSeatHelper::computeSeats($room, $activeUids)['occupied_seats'];
 
             if (!$forceUnderMin && $activeCount < (int) $room['min_players']) {
                 throw new RuntimeException(

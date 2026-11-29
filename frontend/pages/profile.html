@@ -98,8 +98,25 @@
       document.getElementById('pf-email').value = u.email || '';
 
       const verified = Boolean(u.student_verified);
+      const cardStatus = String(u.student_card_status || '').toUpperCase();
+      const rejectReason = String(u.student_reject_reason || '').trim();
+      const hssvBadgeCls = verified
+        ? 'v-badge-green'
+        : cardStatus === 'REJECTED'
+          ? 'v-badge-crimson'
+          : cardStatus === 'PENDING'
+            ? 'v-badge-gold'
+            : 'v-badge-muted';
+      const hssvLabel = verified
+        ? 'ĐÃ DUYỆT HSSV'
+        : cardStatus === 'REJECTED'
+          ? 'BỊ TỪ CHỐI'
+          : cardStatus === 'PENDING'
+            ? 'ĐANG CHỜ XÁC MINH'
+            : 'CHƯA XÁC MINH';
       document.getElementById('pf-hssv-status').innerHTML = `
-        <span class="v-badge ${verified ? 'v-badge-green' : 'v-badge-gold'}">${verified ? 'ĐÃ DUYỆT HSSV' : 'CHƯA DUYỆT / CHỜ XÁC MINH'}</span>
+        <span class="v-badge ${hssvBadgeCls}">${hssvLabel}</span>
+        ${cardStatus === 'REJECTED' && rejectReason ? `<p class="text-muted" style="margin:8px 0 0;font-size:0.82rem;color:#8B1E1E;">Lý do từ chối: ${escapeHtml(rejectReason)}</p>` : ''}
       `;
 
       const rooms = histData?.rooms || histData?.items || (Array.isArray(histData) ? histData : []);

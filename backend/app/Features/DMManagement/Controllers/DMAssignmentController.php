@@ -92,14 +92,47 @@ class DMAssignmentController
         }
 
         $roomStatus = strtoupper((string) ($assignment['room_status'] ?? ''));
-        if (in_array($roomStatus, ['CANCELLED', 'COMPLETED'], true)) {
-            return Response::fail('Phòng chơi đã bị hủy hoặc đã hoàn tất, không thể nhận ca', 'INVALID_ROOM_STATUS', 409);
+        if (in_array($roomStatus, ['CANCELLED', 'COMPLETED', 'EXPIRED'], true)) {
+            return Response::fail('Phòng chơi đã bị hủy, hết hạn hoặc đã hoàn tất, không thể nhận ca', 'INVALID_ROOM_STATUS', 409);
+        }
+
+        // Chặn Quản trò nhận ca trực đã quá thời gian diễn ra
+        $roomId = (int) ($assignment['game_room_id'] ?? 0);
+        if ($roomId > 0) {
+            $slotInfoStmt = $this->pdo->prepare(
+                "SELECT gr.`target_time_slot`, COALESCE(g.`duration_minutes`, 210) AS `duration_minutes`,
+                        (SELECT s.`start_at` FROM `sessions` s WHERE s.`game_room_id` = gr.`id` AND s.`status` = 'SCHEDULED' ORDER BY s.`id` DESC LIMIT 1) AS `sess_start_at`,
+                        (SELECT s.`end_at` FROM `sessions` s WHERE s.`game_room_id` = gr.`id` AND s.`status` = 'SCHEDULED' ORDER BY s.`id` DESC LIMIT 1) AS `sess_end_at`,
+                        (SELECT sp.`proposed_start_at` FROM `schedule_proposals` sp WHERE sp.`game_room_id` = gr.`id` AND sp.`status` IN ('PROPOSED', 'CONFIRMED') ORDER BY sp.`id` DESC LIMIT 1) AS `prop_start_at`
+                 FROM `game_rooms` gr
+                 INNER JOIN `games` g ON g.`id` = gr.`game_id`
+                 WHERE gr.`id` = :rid LIMIT 1"
+            );
+            $slotInfoStmt->execute([':rid' => $roomId]);
+            $slotInfo = $slotInfoStmt->fetch(PDO::FETCH_ASSOC);
+            if ($slotInfo !== false) {
+                $rawStart = trim((string) ($slotInfo['sess_start_at'] ?? $slotInfo['prop_start_at'] ?? $slotInfo['target_time_slot'] ?? ''));
+                $sTs = $rawStart !== '' ? strtotime($rawStart) : false;
+                if ($sTs !== false) {
+                    $durMins = max(60, (int) ($slotInfo['duration_minutes'] ?? 210));
+                    $eTs = !empty($slotInfo['sess_end_at']) && strtotime((string) $slotInfo['sess_end_at']) !== false
+                        ? strtotime((string) $slotInfo['sess_end_at'])
+                        : ($sTs + $durMins * 60);
+                    $nowTs = time();
+                    if ($sTs < ($nowTs - 3600) || $eTs <= $nowTs) {
+                        return Response::fail(
+                            'Ca trực này đã quá thời gian diễn ra (' . date('H:i d/m/Y', $sTs) . '), không thể nhận ca trong quá khứ.',
+                            'SHIFT_EXPIRED',
+                            422
+                        );
+                    }
+                }
+            }
         }
 
         $this->dmRepo->respondAssignment($assignmentId, 'ACCEPTED');
 
         // Khi DM chấp nhận ca, chuyển phòng sang CONFIRMED và đồng bộ dm_assignment_id vào session SCHEDULED nếu có
-        $roomId = (int) ($assignment['game_room_id'] ?? 0);
         if ($roomId > 0) {
             $this->pdo->prepare(
                 "UPDATE `game_rooms`
@@ -261,9 +294,9 @@ class DMAssignmentController
             $nowTs = time();
             foreach ($candidates as $candUid) {
                 if ($myS !== false && $myE !== false) {
-                    // 1. Kiểm tra trùng trong sessions theo thời lượng thực tế từng kịch bản (IN_PROGRESS tính từ started_at) + 30 phút đệm
+                    // 1. Kiểm tra trùng trong sessions (IN_PROGRESS giữ đồng thời cả khung giờ đang chạy thực tế VÀ khung giờ gốc) + 30 phút đệm
                     $cSess = $this->pdo->prepare(
-                        "SELECT s2.`status`, s2.`start_at`, s2.`started_at`, COALESCE(g2.`duration_minutes`, 210) AS `duration_minutes`
+                        "SELECT s2.`status`, s2.`start_at`, s2.`end_at`, s2.`started_at`, COALESCE(g2.`duration_minutes`, 210) AS `duration_minutes`
                          FROM `sessions` s2
                          INNER JOIN `dm_assignments` da2 ON da2.`id` = s2.`dm_assignment_id`
                          INNER JOIN `game_rooms` gr2 ON gr2.`id` = s2.`game_room_id`
@@ -271,51 +304,58 @@ class DMAssignmentController
                          WHERE da2.`dm_user_id` = :uid
                            AND da2.`status` IN ('PENDING', 'ACCEPTED')
                            AND s2.`game_room_id` != :rid
-                           AND s2.`status` IN ('SCHEDULED', 'IN_PROGRESS')"
+                           AND s2.`status` IN ('SCHEDULED', 'IN_PROGRESS')
+                           AND gr2.`status` NOT IN ('CANCELLED', 'COMPLETED', 'EXPIRED')"
                     );
                     $cSess->execute([':uid' => $candUid, ':rid' => $roomId]);
                     $hasSessConflict = false;
                     foreach ($cSess->fetchAll(PDO::FETCH_ASSOC) as $sr) {
                         $isRun = strtoupper((string) $sr['status']) === 'IN_PROGRESS';
                         $oDur = max(60, (int) ($sr['duration_minutes'] ?? 210));
-                        $os = $isRun && !empty($sr['started_at'])
-                            ? strtotime((string) $sr['started_at'])
-                            : strtotime((string) ($sr['start_at'] ?? ''));
-                        if ($os === false) {
-                            $os = $isRun ? $nowTs : false;
+                        $wins = [];
+                        if (!empty($sr['start_at']) && strtotime((string) $sr['start_at']) !== false) {
+                            $s1 = strtotime((string) $sr['start_at']);
+                            $e1 = !empty($sr['end_at']) && strtotime((string) $sr['end_at']) !== false
+                                ? max(strtotime((string) $sr['end_at']), $s1 + $oDur * 60)
+                                : ($s1 + $oDur * 60);
+                            $wins[] = [$s1, $e1];
                         }
-                        if ($os === false) {
-                            continue;
-                        }
-                        $oe = $os + $oDur * 60;
                         if ($isRun) {
-                            $oe = max($oe, $nowTs + 60);
+                            $s2 = !empty($sr['started_at']) && strtotime((string) $sr['started_at']) !== false
+                                ? strtotime((string) $sr['started_at'])
+                                : $nowTs;
+                            $e2 = max($s2 + $oDur * 60, $nowTs + 60);
+                            $wins[] = [$s2, $e2];
                         }
-                        if ($myS < ($oe + 1800) && $myE > ($os - 1800)) {
-                            $hasSessConflict = true;
-                            break;
+                        foreach ($wins as [$os, $oe]) {
+                            if ($myS < ($oe + 1800) && $myE > ($os - 1800)) {
+                                $hasSessConflict = true;
+                                break 2;
+                            }
                         }
                     }
                     if ($hasSessConflict) {
                         continue;
                     }
 
-                    // 2. Kiểm tra trùng với các phòng khác đã gán DM này (PENDING/ACCEPTED) theo target_time_slot
+                    // 2. Kiểm tra trùng với các phòng khác đã gán DM này (PENDING/ACCEPTED) theo target_time_slot hoặc schedule_proposals
                     $cDa = $this->pdo->prepare(
-                        "SELECT gr2.`target_time_slot`, COALESCE(g2.`duration_minutes`, 210) AS `duration_minutes`
+                        "SELECT gr2.`target_time_slot`,
+                                (SELECT sp2.`proposed_start_at` FROM `schedule_proposals` sp2 WHERE sp2.`game_room_id` = gr2.`id` AND sp2.`status` IN ('PROPOSED', 'CONFIRMED') ORDER BY sp2.`id` DESC LIMIT 1) AS `proposed_start_at`,
+                                COALESCE(g2.`duration_minutes`, 210) AS `duration_minutes`
                          FROM `dm_assignments` da2
                          INNER JOIN `game_rooms` gr2 ON gr2.`id` = da2.`game_room_id`
                          INNER JOIN `games` g2 ON g2.`id` = gr2.`game_id`
                          WHERE da2.`dm_user_id` = :uid
                            AND da2.`status` IN ('PENDING', 'ACCEPTED')
                            AND gr2.`id` != :rid
-                           AND gr2.`status` NOT IN ('CANCELLED', 'COMPLETED')
-                           AND gr2.`target_time_slot` IS NOT NULL"
+                           AND gr2.`status` NOT IN ('CANCELLED', 'COMPLETED', 'EXPIRED')"
                     );
                     $cDa->execute([':uid' => $candUid, ':rid' => $roomId]);
                     $hasConflict = false;
                     foreach ($cDa->fetchAll(PDO::FETCH_ASSOC) as $otherRow) {
-                        $os = strtotime((string) $otherRow['target_time_slot']);
+                        $candSlot = trim((string) ($otherRow['proposed_start_at'] ?? $otherRow['target_time_slot'] ?? ''));
+                        $os = $candSlot !== '' ? strtotime($candSlot) : false;
                         if ($os === false) {
                             continue;
                         }

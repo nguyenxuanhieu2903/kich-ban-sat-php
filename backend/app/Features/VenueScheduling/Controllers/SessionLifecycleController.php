@@ -150,7 +150,7 @@ class SessionLifecycleController
 
         $this->pdo->beginTransaction();
         try {
-            $stmt = $this->pdo->prepare('SELECT `id`, `game_room_id`, `dm_assignment_id`, `status` FROM `sessions` WHERE `id` = :id OR `game_room_id` = :rid ORDER BY `id` DESC LIMIT 1 FOR UPDATE');
+            $stmt = $this->pdo->prepare('SELECT `id`, `game_room_id`, `dm_assignment_id`, `physical_room_id`, `venue_id`, `start_at`, `end_at`, `status` FROM `sessions` WHERE `id` = :id OR `game_room_id` = :rid ORDER BY `id` DESC LIMIT 1 FOR UPDATE');
             $stmt->bindValue(':id', $sessionId, PDO::PARAM_INT);
             $stmt->bindValue(':rid', $sessionId, PDO::PARAM_INT);
             $stmt->execute();
@@ -166,16 +166,52 @@ class SessionLifecycleController
 
             $targetRoomId = $session !== false ? (int) $session['game_room_id'] : $sessionId;
             $rmMetaStmt = $this->pdo->prepare(
-                'SELECT `id`, `status`, `min_players`, `max_players`, `total_players`, `creator_id`, `booking_type`, `guest_slots`, `price_details`
-                 FROM `game_rooms` WHERE `id` = :rid LIMIT 1'
+                'SELECT gr.`id`, gr.`status`, gr.`min_players`, gr.`max_players`, gr.`total_players`,
+                        gr.`creator_id`, gr.`booking_type`, gr.`guest_slots`, gr.`target_venue_id`,
+                        gr.`target_time_slot`, gr.`price_details`, COALESCE(g.`duration_minutes`, 210) AS `duration_minutes`
+                 FROM `game_rooms` gr
+                 INNER JOIN `games` g ON g.`id` = gr.`game_id`
+                 WHERE gr.`id` = :rid LIMIT 1'
             );
             $rmMetaStmt->execute([':rid' => $targetRoomId]);
             $rmMeta = $rmMetaStmt->fetch(PDO::FETCH_ASSOC);
 
+            $occupiedSeats = 1;
             if ($rmMeta !== false) {
-                if (in_array(strtoupper((string) ($rmMeta['status'] ?? '')), ['CANCELLED', 'COMPLETED'], true)) {
+                if (in_array(strtoupper((string) ($rmMeta['status'] ?? '')), ['CANCELLED', 'COMPLETED', 'EXPIRED'], true)) {
                     $this->pdo->rollBack();
-                    return Response::fail('Không thể bắt đầu buổi chơi cho phòng đã hủy hoặc đã hoàn tất', 'INVALID_ROOM_STATUS', 409);
+                    return Response::fail('Không thể bắt đầu buổi chơi cho phòng đã hủy, hết hạn hoặc đã hoàn tất', 'INVALID_ROOM_STATUS', 409);
+                }
+
+                // Phương án A: Vẫn cho phép bắt đầu sớm ca tương lai (tiện demo), nhưng CHẶN TUYỆT ĐỐI ca đã qua giờ hẹn (quá khứ)
+                $nowTs = time();
+                $durMins = max(60, (int) ($rmMeta['duration_minutes'] ?? 210));
+                $scheduledStartRaw = ($session !== false && !empty($session['start_at']))
+                    ? (string) $session['start_at']
+                    : trim((string) ($rmMeta['target_time_slot'] ?? ''));
+                if ($scheduledStartRaw === '') {
+                    $pCheck = $this->pdo->prepare("SELECT `proposed_start_at` FROM `schedule_proposals` WHERE `game_room_id` = :rid AND `status` IN ('PROPOSED', 'CONFIRMED') ORDER BY `id` DESC LIMIT 1");
+                    $pCheck->execute([':rid' => $targetRoomId]);
+                    $pVal = $pCheck->fetchColumn();
+                    if (is_string($pVal) && trim($pVal) !== '') {
+                        $scheduledStartRaw = trim($pVal);
+                    }
+                }
+                if ($scheduledStartRaw !== '' && ($session === false || strtoupper((string) ($session['status'] ?? '')) !== 'IN_PROGRESS')) {
+                    $schedTs = strtotime($scheduledStartRaw);
+                    if ($schedTs !== false) {
+                        $schedEndTs = ($session !== false && !empty($session['end_at']) && strtotime((string) $session['end_at']) !== false)
+                            ? strtotime((string) $session['end_at'])
+                            : ($schedTs + $durMins * 60);
+                        if ($schedTs < ($nowTs - 3600) || $schedEndTs <= $nowTs) {
+                            $this->pdo->rollBack();
+                            return Response::fail(
+                                'Ca chơi này đã quá thời gian diễn ra (' . date('H:i d/m/Y', $schedTs) . '), không thể bấm bắt đầu ca trong quá khứ.',
+                                'SHIFT_EXPIRED',
+                                422
+                            );
+                        }
+                    }
                 }
 
                 // Kiểm tra DM đã được phân công và đã chấp nhận ca (ACCEPTED) chưa
@@ -198,6 +234,56 @@ class SessionLifecycleController
                             'DM_NOT_ACCEPTED',
                             409
                         );
+                    }
+                }
+
+                // Kiểm tra DM phụ trách có đang chạy một ca chơi khác (IN_PROGRESS, gồm cả chờ tất toán) hay không.
+                // Chỉ chặn tại thời điểm bấm Bắt đầu ca, không ảnh hưởng việc Admin phân công trước nhiều ca cho DM.
+                $responsibleDmUserId = 0;
+                if ($session !== false && !empty($session['dm_assignment_id'])) {
+                    $sessDmStmt = $this->pdo->prepare('SELECT `dm_user_id` FROM `dm_assignments` WHERE `id` = :daid LIMIT 1');
+                    $sessDmStmt->execute([':daid' => (int) $session['dm_assignment_id']]);
+                    $responsibleDmUserId = (int) ($sessDmStmt->fetchColumn() ?: 0);
+                }
+                if ($responsibleDmUserId <= 0 && $latestDa !== false) {
+                    $responsibleDmUserId = (int) ($latestDa['dm_user_id'] ?? 0);
+                }
+                if ($responsibleDmUserId <= 0 && $actorRole === 'DM') {
+                    $responsibleDmUserId = (int) $auth['id'];
+                }
+
+                if ($responsibleDmUserId > 0) {
+                    $busyDmStmt = $this->pdo->prepare(
+                        'SELECT s.`id` AS `session_id`, s.`game_room_id`, s.`completed_at`, gr.`title` AS `room_title`
+                         FROM `sessions` s
+                         INNER JOIN `dm_assignments` da ON da.`id` = s.`dm_assignment_id`
+                         INNER JOIN `game_rooms` gr ON gr.`id` = s.`game_room_id`
+                         WHERE da.`dm_user_id` = :dm_uid
+                           AND s.`status` = \'IN_PROGRESS\'
+                           AND gr.`status` NOT IN (\'COMPLETED\', \'CANCELLED\')
+                           AND s.`game_room_id` != :target_rid
+                         ORDER BY s.`id` DESC
+                         LIMIT 1 FOR UPDATE'
+                    );
+                    $busyDmStmt->bindValue(':dm_uid', $responsibleDmUserId, PDO::PARAM_INT);
+                    $busyDmStmt->bindValue(':target_rid', $targetRoomId, PDO::PARAM_INT);
+                    $busyDmStmt->execute();
+                    $activeOther = $busyDmStmt->fetch(PDO::FETCH_ASSOC);
+
+                    if ($activeOther !== false) {
+                        $this->pdo->rollBack();
+                        $busyRoomId = (int) $activeOther['game_room_id'];
+                        $busyTitle = trim((string) ($activeOther['room_title'] ?? "Phòng #{$busyRoomId}"));
+                        $waitingSettle = !empty($activeOther['completed_at']);
+                        $msg = $waitingSettle
+                            ? "Quản trò đang có ca chơi phòng #{$busyRoomId} ('{$busyTitle}') chờ tất toán tại quầy. Vui lòng hoàn tất tất toán ca đó trước khi bắt đầu ca mới."
+                            : "Quản trò đang điều hành ca chơi phòng #{$busyRoomId} ('{$busyTitle}'). Vui lòng hoàn tất và cập nhật xong trạng thái ca hiện tại trước khi bắt đầu ca mới.";
+                        return Response::fail($msg, 'DM_HAS_ACTIVE_SESSION', 409, [
+                            'active_session_id' => (int) $activeOther['session_id'],
+                            'active_game_room_id' => $busyRoomId,
+                            'active_room_title' => $busyTitle,
+                            'waiting_settle' => $waitingSettle,
+                        ]);
                     }
                 }
 
@@ -261,9 +347,43 @@ class SessionLifecycleController
                         $dmAssignId = (int) $this->pdo->lastInsertId();
                     }
 
-                    // 3. Get physical room & venue
-                    $prStmt = $this->pdo->query('SELECT `id`, `venue_id` FROM `physical_rooms` LIMIT 1');
-                    $pr = $prStmt->fetch(PDO::FETCH_ASSOC) ?: ['id' => 1, 'venue_id' => 1];
+                    // 3. Tìm phòng vật lý đang trống, không bảo trì, đủ sức chứa và không có ca IN_PROGRESS (không bốc đại LIMIT 1)
+                    $reqCap = max(1, $occupiedSeats);
+                    $targetVid = !empty($rmMeta['target_venue_id']) ? (int) $rmMeta['target_venue_id'] : 0;
+                    $prPickSql = "SELECT pr.`id`, pr.`venue_id`, pr.`name`
+                                  FROM `physical_rooms` pr
+                                  INNER JOIN `venues` v ON v.`id` = pr.`venue_id` AND v.`status` = 'ACTIVE'
+                                  WHERE pr.`status` = 'ACTIVE'
+                                    AND (pr.`is_maintenance` = 0 OR pr.`is_maintenance` IS NULL)
+                                    AND pr.`capacity` >= :cap
+                                    AND NOT EXISTS (
+                                        SELECT 1 FROM `sessions` s_run
+                                        INNER JOIN `game_rooms` gr_run ON gr_run.`id` = s_run.`game_room_id`
+                                        WHERE s_run.`physical_room_id` = pr.`id`
+                                          AND s_run.`status` = 'IN_PROGRESS'
+                                          AND gr_run.`status` NOT IN ('CANCELLED', 'COMPLETED', 'EXPIRED')
+                                    )
+                                    AND NOT EXISTS (
+                                        SELECT 1 FROM `offline_room_blocks` orb
+                                        WHERE orb.`physical_room_id` = pr.`id`
+                                          AND orb.`start_at` < DATE_ADD(NOW(), INTERVAL 4 HOUR)
+                                          AND orb.`end_at` > NOW()
+                                    )
+                                  ORDER BY (pr.`venue_id` = :tvid) DESC, pr.`capacity` ASC, pr.`id` ASC
+                                  LIMIT 1";
+                    $prStmt = $this->pdo->prepare($prPickSql);
+                    $prStmt->bindValue(':cap', $reqCap, PDO::PARAM_INT);
+                    $prStmt->bindValue(':tvid', $targetVid, PDO::PARAM_INT);
+                    $prStmt->execute();
+                    $pr = $prStmt->fetch(PDO::FETCH_ASSOC);
+                    if ($pr === false) {
+                        $this->pdo->rollBack();
+                        return Response::fail(
+                            'Hiện không có phòng vật lý nào trống và đủ sức chứa để bắt đầu buổi chơi. Vui lòng liên hệ Quản trị viên sắp xếp phòng.',
+                            'PHYSICAL_ROOM_CONFLICT',
+                            409
+                        );
+                    }
 
                     // 4. Insert session
                     $insSess = $this->pdo->prepare(
@@ -310,6 +430,44 @@ class SessionLifecycleController
                     'INVALID_SESSION_STATUS',
                     409
                 );
+            }
+
+            // Chặn 2 ca chơi khác nhau chạy đồng thời trong cùng 1 phòng vật lý (và kiểm tra phòng không bảo trì)
+            $prIdCheck = (int) ($session['physical_room_id'] ?? 0);
+            if ($prIdCheck > 0) {
+                $prStateStmt = $this->pdo->prepare('SELECT `name`, `status`, `is_maintenance` FROM `physical_rooms` WHERE `id` = :prid LIMIT 1');
+                $prStateStmt->execute([':prid' => $prIdCheck]);
+                $prState = $prStateStmt->fetch(PDO::FETCH_ASSOC);
+                if ($prState !== false && (strtoupper((string) ($prState['status'] ?? '')) !== 'ACTIVE' || !empty($prState['is_maintenance']))) {
+                    $this->pdo->rollBack();
+                    return Response::fail(
+                        "Phòng vật lý '{$prState['name']}' hiện đang bảo trì hoặc ngưng hoạt động, không thể bắt đầu buổi chơi.",
+                        'PHYSICAL_ROOM_UNAVAILABLE',
+                        409
+                    );
+                }
+
+                $busyPrStmt = $this->pdo->prepare(
+                    "SELECT s.`id`, s.`game_room_id`, gr.`title`
+                     FROM `sessions` s
+                     INNER JOIN `game_rooms` gr ON gr.`id` = s.`game_room_id`
+                     WHERE s.`physical_room_id` = :prid
+                       AND s.`status` = 'IN_PROGRESS'
+                       AND s.`game_room_id` != :cur_rid
+                       AND gr.`status` NOT IN ('CANCELLED', 'COMPLETED', 'EXPIRED')
+                     LIMIT 1 FOR UPDATE"
+                );
+                $busyPrStmt->execute([':prid' => $prIdCheck, ':cur_rid' => (int) $session['game_room_id']]);
+                $busyPr = $busyPrStmt->fetch(PDO::FETCH_ASSOC);
+                if ($busyPr !== false) {
+                    $this->pdo->rollBack();
+                    $prLabel = $prState ? (string) $prState['name'] : "Phòng vật lý #{$prIdCheck}";
+                    return Response::fail(
+                        "{$prLabel} đang có buổi chơi phòng #{$busyPr['game_room_id']} diễn ra. Vui lòng chờ ca hiện tại hoàn tất hoặc nhờ Admin đổi sang phòng vật lý khác.",
+                        'PHYSICAL_ROOM_IN_USE',
+                        409
+                    );
+                }
             }
 
             $upd = $this->pdo->prepare(
@@ -778,6 +936,19 @@ class SessionLifecycleController
             $pStmt->execute();
             $allParticipants = $pStmt->fetchAll(PDO::FETCH_ASSOC);
 
+            $activeMemberIds = array_values(array_unique(array_map(static fn (array $row): int => (int) $row['user_id'], $allParticipants)));
+            $validAbsentIds = array_values(array_intersect($absentUserIds, $activeMemberIds));
+            if (empty($validAbsentIds)) {
+                $this->pdo->rollBack();
+                return Response::fail(
+                    'Người chơi được chọn không phải là thành viên đang tham gia trong phòng chơi này',
+                    'INVALID_ABSENT_USER',
+                    422
+                );
+            }
+            $absentUserIds = $validAbsentIds;
+            $absentCount = count($absentUserIds);
+
             $notiRepo = new \App\Features\Notification\Repositories\NotificationRepository($this->pdo);
 
             if ($absentCount === 1) {
@@ -807,6 +978,10 @@ class SessionLifecycleController
                 ->execute([':r' => 'CANCELLED_ON_SITE: Hủy ca tại chỗ do thiếu từ 2 người chơi trở lên (No-show)', ':id' => $actualSessionId]);
             $this->pdo->prepare('UPDATE `game_rooms` SET `status` = \'CANCELLED\', `cancelled_at` = NOW(), `cancel_reason` = :r, `updated_at` = NOW() WHERE `id` = :rid')
                 ->execute([':r' => 'CANCELLED_ON_SITE: Hủy ca tại chỗ do thiếu từ 2 người chơi trở lên (No-show)', ':rid' => $roomId]);
+            $this->pdo->prepare(
+                "UPDATE `dm_assignments` SET `status` = 'REVOKED', `reason` = 'Hủy ca tại chỗ do thiếu từ 2 người chơi trở lên (No-show)', `revoked_at` = NOW(), `updated_at` = NOW()
+                 WHERE `game_room_id` = :rid AND `status` IN ('PENDING', 'ACCEPTED')"
+            )->execute([':rid' => $roomId]);
 
             $refundedUsers = [];
             $forfeitedUsers = [];
@@ -971,6 +1146,7 @@ class SessionLifecycleController
         $partStmt = $this->pdo->prepare(
             'SELECT `id` FROM `room_participants`
              WHERE `game_room_id` = :rid AND `user_id` = :uid
+               AND `status` IN (\'DEPOSITED\', \'PENDING_DEPOSIT\')
              LIMIT 1'
         );
         $partStmt->bindValue(':rid', (int) $session['game_room_id'], PDO::PARAM_INT);
@@ -978,7 +1154,7 @@ class SessionLifecycleController
         $partStmt->execute();
         $authRole = strtoupper((string) ($auth['role_code'] ?? $auth['role'] ?? ''));
         if ($partStmt->fetchColumn() === false && $authRole !== 'ADMIN') {
-            return Response::fail('Bạn không phải là người tham gia ca chơi này', 'FORBIDDEN', 403);
+            return Response::fail('Chỉ người chơi thực sự tham gia buổi chơi này mới có quyền gửi đánh giá', 'FORBIDDEN', 403);
         }
 
         $dupStmt = $this->pdo->prepare(

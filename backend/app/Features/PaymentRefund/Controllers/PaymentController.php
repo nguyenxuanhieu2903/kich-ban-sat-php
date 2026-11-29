@@ -105,6 +105,15 @@ class PaymentController
             return Response::fail('Bạn không có quyền thực hiện thanh toán cho người khác', 'FORBIDDEN', 403);
         }
 
+        if (strtoupper((string) ($payment['status'] ?? '')) === 'CANCELLED') {
+            return Response::fail('Khoản thanh toán này đã bị hủy hoặc đã hoàn tiền, không thể thanh toán', 'PAYMENT_CANCELLED', 409);
+        }
+        if (in_array(strtoupper((string) ($payment['room_status'] ?? '')), ['CANCELLED', 'COMPLETED', 'EXPIRED'], true)) {
+            return Response::fail('Phòng chơi đã hủy, hết hạn hoặc hoàn tất, không thể thanh toán cọc', 'INVALID_ROOM_STATUS', 409);
+        }
+        if (in_array(strtoupper((string) ($payment['participant_status'] ?? '')), ['LEFT', 'CANCELLED_UNPAID', 'CANCELLED_BY_ADMIN'], true)) {
+            return Response::fail('Bạn không còn là thành viên đang hoạt động trong phòng chơi này', 'INVALID_PARTICIPANT_STATUS', 409);
+        }
         if ($payment['status'] === 'PAID') {
             return Response::fail('Khoản thanh toán này đã được thanh toán đầy đủ', 'PAYMENT_ALREADY_COMPLETED', 400);
         }
@@ -164,6 +173,16 @@ class PaymentController
         // Chống IDOR
         if ($userRole !== 'ADMIN' && (int) $payment['user_id'] !== (int) $auth['id']) {
             return Response::fail('Bạn không có quyền thực hiện thanh toán cho người khác', 'FORBIDDEN', 403);
+        }
+
+        if (strtoupper((string) ($payment['status'] ?? '')) === 'CANCELLED') {
+            return Response::fail('Khoản thanh toán này đã bị hủy hoặc đã hoàn tiền, không thể thanh toán', 'PAYMENT_CANCELLED', 409);
+        }
+        if (in_array(strtoupper((string) ($payment['room_status'] ?? '')), ['CANCELLED', 'COMPLETED', 'EXPIRED'], true)) {
+            return Response::fail('Phòng chơi đã hủy, hết hạn hoặc hoàn tất, không thể thanh toán phần còn lại', 'INVALID_ROOM_STATUS', 409);
+        }
+        if (in_array(strtoupper((string) ($payment['participant_status'] ?? '')), ['LEFT', 'CANCELLED_UNPAID', 'CANCELLED_BY_ADMIN'], true)) {
+            return Response::fail('Bạn không còn là thành viên đang hoạt động trong phòng chơi này', 'INVALID_PARTICIPANT_STATUS', 409);
         }
 
         $totalAmount = (int) $payment['amount'];
@@ -236,9 +255,22 @@ class PaymentController
 
         $paymentType = strtoupper(trim((string) ($body['payment_type'] ?? 'DEPOSIT')));
 
-        $rStmt = $this->pdo->prepare('SELECT `id`, `booking_type`, `total_players`, `max_players`, `guest_slots`, `creator_id`, `price_details` FROM `game_rooms` WHERE `id` = :rid LIMIT 1');
+        $rStmt = $this->pdo->prepare('SELECT `id`, `status`, `target_time_slot`, `booking_type`, `total_players`, `max_players`, `guest_slots`, `creator_id`, `price_details` FROM `game_rooms` WHERE `id` = :rid LIMIT 1');
         $rStmt->execute([':rid' => $roomId]);
         $roomData = $rStmt->fetch(PDO::FETCH_ASSOC);
+        if ($roomData === false) {
+            return Response::fail('Không tìm thấy phòng chơi yêu cầu', 'ROOM_NOT_FOUND', 404);
+        }
+        $quickRoomStatus = strtoupper((string) ($roomData['status'] ?? ''));
+        if (in_array($quickRoomStatus, ['CANCELLED', 'COMPLETED', 'EXPIRED'], true)) {
+            return Response::fail('Phòng chơi đã hủy, hết hạn hoặc đã hoàn tất, không thể thực hiện thanh toán', 'INVALID_ROOM_STATUS', 409);
+        }
+        if ($paymentType !== 'REMAINING' && $quickRoomStatus === 'FORMING' && !empty($roomData['target_time_slot'])) {
+            $slotTs = strtotime((string) $roomData['target_time_slot']);
+            if ($slotTs !== false && $slotTs <= time()) {
+                return Response::fail('Khung giờ dự kiến của phòng chơi này đã qua, không thể thanh toán cọc', 'ROOM_SLOT_EXPIRED', 422);
+            }
+        }
         $activeUidsStmt = $this->pdo->prepare(
             'SELECT `user_id` FROM `room_participants`
              WHERE `game_room_id` = :rid AND `status` IN (\'PENDING_DEPOSIT\', \'DEPOSITED\', \'LEAVE_REQUESTED\')'

@@ -144,7 +144,7 @@
           });
         });
       } catch (err) {
-        grid.innerHTML = `<div class="portal-panel" style="grid-column:1/-1;text-align:center;">Lỗi tải danh sách phòng: ${err.message}</div>`;
+        grid.innerHTML = `<div class="portal-panel" style="grid-column:1/-1;text-align:center;">Lỗi tải danh sách phòng: ${escapeHtml(err.message)}</div>`;
       }
     }
 

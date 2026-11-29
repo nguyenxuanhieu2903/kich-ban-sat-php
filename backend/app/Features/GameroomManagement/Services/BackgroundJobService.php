@@ -42,12 +42,9 @@ class BackgroundJobService
      */
     public function runFormationTimeout(): int
     {
-        // Lấy danh sách các phòng FORMING đã quá hạn
-        $sql = "SELECT gr.`id`, gr.`title`, gr.`min_players`, gr.`replacement_reason`,
-                       (SELECT COUNT(*) FROM `room_participants` rp
-                        WHERE rp.`game_room_id` = gr.`id`
-                          AND rp.`status` IN ('PENDING_DEPOSIT', 'DEPOSITED', 'LEAVE_REQUESTED')
-                       ) AS `current_players`
+        // Lấy danh sách các phòng FORMING đã quá hạn (gom đủ dữ liệu để tính chính xác số chỗ qua RoomSeatHelper)
+        $sql = "SELECT gr.`id`, gr.`title`, gr.`creator_id`, gr.`min_players`, gr.`max_players`,
+                       gr.`total_players`, gr.`price_details`, gr.`replacement_reason`
                 FROM `game_rooms` gr
                 WHERE gr.`status` = 'FORMING'
                   AND gr.`formation_deadline_at` <= NOW()";
@@ -56,11 +53,18 @@ class BackgroundJobService
         $expiredRooms = $stmt !== false ? $stmt->fetchAll(PDO::FETCH_ASSOC) : [];
 
         $cancelledCount = 0;
+        $partUidsStmt = $this->pdo->prepare(
+            "SELECT `user_id` FROM `room_participants`
+             WHERE `game_room_id` = :rid
+               AND `status` IN ('PENDING_DEPOSIT', 'DEPOSITED', 'LEAVE_REQUESTED')"
+        );
 
         foreach ($expiredRooms as $room) {
-            $currentPlayers = (int) $room['current_players'];
-            $minPlayers = (int) $room['min_players'];
             $roomId = (int) $room['id'];
+            $partUidsStmt->execute([':rid' => $roomId]);
+            $activeUids = array_map('intval', $partUidsStmt->fetchAll(PDO::FETCH_COLUMN));
+            $currentPlayers = (int) \App\Shared\Services\RoomSeatHelper::computeSeats($room, $activeUids)['occupied_seats'];
+            $minPlayers = (int) $room['min_players'];
 
             // Cơ chế gia hạn thông minh: Nếu phòng đã gom được >= 70% sĩ số và chưa từng gia hạn, tự động gia hạn thêm 24h
             if ($currentPlayers < $minPlayers && $currentPlayers >= (int) ceil($minPlayers * 0.7) && ($room['replacement_reason'] ?? '') !== 'AUTO_EXTENDED_24H') {
@@ -92,17 +96,32 @@ class BackgroundJobService
                     $upRoom->bindValue(':room_id', $roomId, PDO::PARAM_INT);
                     $upRoom->execute();
 
-                    // Cập nhật thành viên phòng
-                    $upParts = $this->pdo->prepare(
+                    // Thành viên chưa cọc -> CANCELLED_UNPAID; thành viên đã cọc -> CANCELLED_BY_ADMIN (bảo toàn quyền hoàn cọc)
+                    $this->pdo->prepare(
                         'UPDATE `room_participants`
                          SET `status` = \'CANCELLED_UNPAID\',
                              `cancelled_at` = NOW(),
                              `cancel_reason` = \'Phòng chơi tự động giải tán do không gom đủ người\',
                              `updated_at` = NOW()
-                         WHERE `game_room_id` = :room_id AND `status` IN (\'PENDING_DEPOSIT\', \'DEPOSITED\', \'LEAVE_REQUESTED\')'
-                    );
-                    $upParts->bindValue(':room_id', $roomId, PDO::PARAM_INT);
-                    $upParts->execute();
+                         WHERE `game_room_id` = :room_id AND `status` = \'PENDING_DEPOSIT\''
+                    )->execute([':room_id' => $roomId]);
+                    $this->pdo->prepare(
+                        'UPDATE `room_participants`
+                         SET `status` = \'CANCELLED_BY_ADMIN\',
+                             `cancelled_at` = NOW(),
+                             `cancel_reason` = \'Phòng chơi tự động giải tán do không gom đủ người\',
+                             `updated_at` = NOW()
+                         WHERE `game_room_id` = :room_id AND `status` IN (\'DEPOSITED\', \'LEAVE_REQUESTED\')'
+                    )->execute([':room_id' => $roomId]);
+
+                    // Thu hồi ca DM (nếu đã gán) và hủy các đề xuất lịch đang mở
+                    $this->pdo->prepare(
+                        "UPDATE `dm_assignments` SET `status` = 'REVOKED', `reason` = 'Phòng quá hạn gom đội tự động giải tán', `revoked_at` = NOW(), `updated_at` = NOW()
+                         WHERE `game_room_id` = :room_id AND `status` IN ('PENDING', 'ACCEPTED')"
+                    )->execute([':room_id' => $roomId]);
+                    $this->pdo->prepare(
+                        "UPDATE `schedule_proposals` SET `status` = 'CANCELLED' WHERE `game_room_id` = :room_id AND `status` = 'PROPOSED'"
+                    )->execute([':room_id' => $roomId]);
 
                     // Lấy danh sách user_id để gửi notification
                     $uStmt = $this->pdo->prepare('SELECT `user_id` FROM `room_participants` WHERE `game_room_id` = :room_id');
@@ -143,6 +162,7 @@ class BackgroundJobService
                 FROM `room_participants` rp
                 INNER JOIN `game_rooms` gr ON gr.`id` = rp.`game_room_id`
                 WHERE rp.`status` = 'PENDING_DEPOSIT'
+                  AND gr.`status` NOT IN ('CANCELLED', 'COMPLETED', 'EXPIRED', 'IN_PROGRESS')
                   AND rp.`deposit_deadline_at` IS NOT NULL
                   AND rp.`deposit_deadline_at` <= NOW()";
 

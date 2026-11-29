@@ -243,37 +243,197 @@ class SchedulingRepository extends BaseRepository
     public function findAvailableDmUserId(string $startAt, string $endAt, int $bufferMinutes = 30): ?int
     {
         return $this->executeQuery(function () use ($startAt, $endAt, $bufferMinutes): ?int {
-            $stmt = $this->pdo->prepare(
-                'SELECT u.`id`
+            $bufSec = max(0, $bufferMinutes) * 60;
+            $myS = strtotime($startAt);
+            $myE = strtotime($endAt);
+            $nowTs = time();
+
+            $dmStmt = $this->pdo->query(
+                "SELECT u.`id`
                  FROM `users` u
                  INNER JOIN `roles` r ON r.`id` = u.`role_id`
-                 WHERE r.`code` = \'DM\'
-                   AND u.`status` = \'ACTIVE\'
-                   AND NOT EXISTS (
-                       SELECT 1
-                       FROM `sessions` s
-                       INNER JOIN `dm_assignments` da ON da.`id` = s.`dm_assignment_id`
-                       WHERE da.`dm_user_id` = u.`id`
-                         AND s.`status` IN (\'SCHEDULED\', \'IN_PROGRESS\')
-                         AND s.`start_at` < DATE_ADD(:end_at, INTERVAL :buf1 MINUTE)
-                         AND s.`end_at` > DATE_SUB(:start_at, INTERVAL :buf2 MINUTE)
-                   )
-                 ORDER BY u.`id` ASC
-                 LIMIT 1'
+                 WHERE r.`code` = 'DM'
+                   AND u.`status` = 'ACTIVE'
+                 ORDER BY u.`id` ASC"
             );
-            $stmt->bindValue(':end_at', $endAt, PDO::PARAM_STR);
-            $stmt->bindValue(':start_at', $startAt, PDO::PARAM_STR);
-            $stmt->bindValue(':buf1', max(0, $bufferMinutes), PDO::PARAM_INT);
-            $stmt->bindValue(':buf2', max(0, $bufferMinutes), PDO::PARAM_INT);
-            $stmt->execute();
+            $dmIds = $dmStmt ? array_map('intval', $dmStmt->fetchAll(PDO::FETCH_COLUMN)) : [];
+            if (empty($dmIds)) {
+                return null;
+            }
 
-            $id = $stmt->fetchColumn();
-            if ($id !== false && $id !== null) {
-                return (int) $id;
+            if ($myS === false || $myE === false) {
+                return $dmIds[0];
+            }
+
+            $sessStmt = $this->pdo->prepare(
+                "SELECT s.`status`, s.`start_at`, s.`end_at`, s.`started_at`,
+                        COALESCE(g.`duration_minutes`, 210) AS `duration_minutes`
+                 FROM `sessions` s
+                 INNER JOIN `dm_assignments` da ON da.`id` = s.`dm_assignment_id`
+                 INNER JOIN `game_rooms` gr ON gr.`id` = s.`game_room_id`
+                 INNER JOIN `games` g ON g.`id` = gr.`game_id`
+                 WHERE da.`dm_user_id` = :dm_uid
+                   AND da.`status` IN ('PENDING', 'ACCEPTED')
+                   AND s.`status` IN ('SCHEDULED', 'IN_PROGRESS')
+                   AND gr.`status` NOT IN ('CANCELLED', 'COMPLETED', 'EXPIRED')"
+            );
+            $daOnlyStmt = $this->pdo->prepare(
+                "SELECT gr.`target_time_slot`,
+                        (SELECT sp.`proposed_start_at` FROM `schedule_proposals` sp WHERE sp.`game_room_id` = gr.`id` AND sp.`status` IN ('PROPOSED', 'CONFIRMED') ORDER BY sp.`id` DESC LIMIT 1) AS `proposed_start_at`,
+                        COALESCE(g.`duration_minutes`, 210) AS `duration_minutes`
+                 FROM `dm_assignments` da
+                 INNER JOIN `game_rooms` gr ON gr.`id` = da.`game_room_id`
+                 INNER JOIN `games` g ON g.`id` = gr.`game_id`
+                 WHERE da.`dm_user_id` = :dm_uid
+                   AND da.`status` IN ('PENDING', 'ACCEPTED')
+                   AND gr.`status` NOT IN ('CANCELLED', 'COMPLETED', 'EXPIRED')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM `sessions` s WHERE s.`game_room_id` = gr.`id` AND s.`status` IN ('SCHEDULED', 'IN_PROGRESS')
+                   )"
+            );
+
+            foreach ($dmIds as $dmId) {
+                $conflict = false;
+                $sessStmt->execute([':dm_uid' => $dmId]);
+                foreach ($sessStmt->fetchAll(PDO::FETCH_ASSOC) as $sr) {
+                    $oDur = max(60, (int) ($sr['duration_minutes'] ?? 210));
+                    $isRun = strtoupper((string) $sr['status']) === 'IN_PROGRESS';
+                    $wins = [];
+                    if (!empty($sr['start_at']) && strtotime((string) $sr['start_at']) !== false) {
+                        $s1 = strtotime((string) $sr['start_at']);
+                        $e1 = !empty($sr['end_at']) && strtotime((string) $sr['end_at']) !== false
+                            ? max(strtotime((string) $sr['end_at']), $s1 + $oDur * 60)
+                            : ($s1 + $oDur * 60);
+                        $wins[] = [$s1, $e1];
+                    }
+                    if ($isRun) {
+                        $s2 = !empty($sr['started_at']) && strtotime((string) $sr['started_at']) !== false
+                            ? strtotime((string) $sr['started_at'])
+                            : $nowTs;
+                        $e2 = max($s2 + $oDur * 60, $nowTs + 60);
+                        $wins[] = [$s2, $e2];
+                    }
+                    foreach ($wins as [$os, $oe]) {
+                        if ($myS < ($oe + $bufSec) && $myE > ($os - $bufSec)) {
+                            $conflict = true;
+                            break 2;
+                        }
+                    }
+                }
+                if ($conflict) {
+                    continue;
+                }
+
+                $daOnlyStmt->execute([':dm_uid' => $dmId]);
+                foreach ($daOnlyStmt->fetchAll(PDO::FETCH_ASSOC) as $dr) {
+                    $raw = trim((string) ($dr['proposed_start_at'] ?? $dr['target_time_slot'] ?? ''));
+                    $os = $raw !== '' ? strtotime($raw) : false;
+                    if ($os === false) {
+                        continue;
+                    }
+                    $oe = $os + max(60, (int) ($dr['duration_minutes'] ?? 210)) * 60;
+                    if ($myS < ($oe + $bufSec) && $myE > ($os - $bufSec)) {
+                        $conflict = true;
+                        break;
+                    }
+                }
+                if (!$conflict) {
+                    return $dmId;
+                }
             }
 
             // Không gán chồng lịch Quản trò đang bận: trả về null để caller xử lý (409 DM_UNAVAILABLE)
             return null;
+        });
+    }
+
+    /**
+     * Check if a specific DM has a conflicting assignment or session in [startAt, endAt] +/- bufferMinutes.
+     */
+    public function hasDmScheduleConflict(
+        int $dmUserId,
+        string $startAt,
+        string $endAt,
+        int $excludeRoomId = 0,
+        int $bufferMinutes = 30
+    ): bool {
+        return $this->executeQuery(function () use ($dmUserId, $startAt, $endAt, $excludeRoomId, $bufferMinutes): bool {
+            $bufSec = max(0, $bufferMinutes) * 60;
+            $myS = strtotime($startAt);
+            $myE = strtotime($endAt);
+            if ($myS === false || $myE === false) {
+                return false;
+            }
+            $nowTs = time();
+
+            $sessStmt = $this->pdo->prepare(
+                "SELECT s.`status`, s.`start_at`, s.`end_at`, s.`started_at`,
+                        COALESCE(g.`duration_minutes`, 210) AS `duration_minutes`
+                 FROM `sessions` s
+                 INNER JOIN `dm_assignments` da ON da.`id` = s.`dm_assignment_id`
+                 INNER JOIN `game_rooms` gr ON gr.`id` = s.`game_room_id`
+                 INNER JOIN `games` g ON g.`id` = gr.`game_id`
+                 WHERE da.`dm_user_id` = :dm_uid
+                   AND da.`status` IN ('PENDING', 'ACCEPTED')
+                   AND s.`game_room_id` != :ex_rid
+                   AND s.`status` IN ('SCHEDULED', 'IN_PROGRESS')
+                   AND gr.`status` NOT IN ('CANCELLED', 'COMPLETED', 'EXPIRED')"
+            );
+            $sessStmt->execute([':dm_uid' => $dmUserId, ':ex_rid' => $excludeRoomId]);
+            foreach ($sessStmt->fetchAll(PDO::FETCH_ASSOC) as $sr) {
+                $oDur = max(60, (int) ($sr['duration_minutes'] ?? 210));
+                $isRun = strtoupper((string) $sr['status']) === 'IN_PROGRESS';
+                $wins = [];
+                if (!empty($sr['start_at']) && strtotime((string) $sr['start_at']) !== false) {
+                    $s1 = strtotime((string) $sr['start_at']);
+                    $e1 = !empty($sr['end_at']) && strtotime((string) $sr['end_at']) !== false
+                        ? max(strtotime((string) $sr['end_at']), $s1 + $oDur * 60)
+                        : ($s1 + $oDur * 60);
+                    $wins[] = [$s1, $e1];
+                }
+                if ($isRun) {
+                    $s2 = !empty($sr['started_at']) && strtotime((string) $sr['started_at']) !== false
+                        ? strtotime((string) $sr['started_at'])
+                        : $nowTs;
+                    $e2 = max($s2 + $oDur * 60, $nowTs + 60);
+                    $wins[] = [$s2, $e2];
+                }
+                foreach ($wins as [$os, $oe]) {
+                    if ($myS < ($oe + $bufSec) && $myE > ($os - $bufSec)) {
+                        return true;
+                    }
+                }
+            }
+
+            $daStmt = $this->pdo->prepare(
+                "SELECT gr.`target_time_slot`,
+                        (SELECT sp.`proposed_start_at` FROM `schedule_proposals` sp WHERE sp.`game_room_id` = gr.`id` AND sp.`status` IN ('PROPOSED', 'CONFIRMED') ORDER BY sp.`id` DESC LIMIT 1) AS `proposed_start_at`,
+                        COALESCE(g.`duration_minutes`, 210) AS `duration_minutes`
+                 FROM `dm_assignments` da
+                 INNER JOIN `game_rooms` gr ON gr.`id` = da.`game_room_id`
+                 INNER JOIN `games` g ON g.`id` = gr.`game_id`
+                 WHERE da.`dm_user_id` = :dm_uid
+                   AND da.`status` IN ('PENDING', 'ACCEPTED')
+                   AND gr.`id` != :ex_rid
+                   AND gr.`status` NOT IN ('CANCELLED', 'COMPLETED', 'EXPIRED')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM `sessions` s WHERE s.`game_room_id` = gr.`id` AND s.`status` IN ('SCHEDULED', 'IN_PROGRESS')
+                   )"
+            );
+            $daStmt->execute([':dm_uid' => $dmUserId, ':ex_rid' => $excludeRoomId]);
+            foreach ($daStmt->fetchAll(PDO::FETCH_ASSOC) as $dr) {
+                $raw = trim((string) ($dr['proposed_start_at'] ?? $dr['target_time_slot'] ?? ''));
+                $os = $raw !== '' ? strtotime($raw) : false;
+                if ($os === false) {
+                    continue;
+                }
+                $oe = $os + max(60, (int) ($dr['duration_minutes'] ?? 210)) * 60;
+                if ($myS < ($oe + $bufSec) && $myE > ($os - $bufSec)) {
+                    return true;
+                }
+            }
+
+            return false;
         });
     }
 }

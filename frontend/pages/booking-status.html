@@ -45,7 +45,9 @@
         const myPart = participants.find((p) => Number(p.user_id) === myUid && !['LEFT', 'CANCELLED', 'CANCELLED_UNPAID', 'CANCELLED_BY_ADMIN'].includes(String(p.status)));
 
         if (!isPlayer) {
-          const totalCollected = payments.reduce((sum, p) => sum + Number(p.paid_amount || 0), 0);
+          const totalCollected = payments
+            .filter((p) => String(p.status || '').toUpperCase() !== 'CANCELLED')
+            .reduce((sum, p) => sum + Number(p.paid_amount || 0), 0);
           root.innerHTML = `
             <div class="portal-hero">
               <div>
@@ -111,7 +113,9 @@
         const roomStUpper = String(room.status || '').toUpperCase();
         const canPayRemaining = ['SCHEDULED', 'CONFIRMED', 'IN_PROGRESS'].includes(roomStUpper);
 
-        const paidAmt = myPayments.reduce((sum, p) => sum + Number(p.paid_amount || 0), 0);
+        const paidAmt = myPayments
+          .filter((p) => String(p.status || '').toUpperCase() !== 'CANCELLED')
+          .reduce((sum, p) => sum + Number(p.paid_amount || 0), 0);
         const totalAmt = Math.max(paidAmt, quotedTotal);
         const remaining = Math.max(0, totalAmt - paidAmt);
         const depAmt = Math.min(totalAmt, seatCount * 50000);
@@ -156,7 +160,7 @@
               <div class="summary-row total"><span>Còn phải thanh toán</span><span>${formatVND(remaining)}</span></div>
               <div style="margin-top:18px;display:flex;flex-direction:column;gap:10px;">
                 ${!myPart ? `<a href="./room-detail.html?id=${encodeURIComponent(room.id)}" class="btn btn-ghost">Vào chi tiết phòng để tham gia trước khi đặt cọc</a>` : ''}
-                ${myPart && paidAmt === 0 && !['CANCELLED', 'COMPLETED'].includes(roomStUpper) ? `<button class="btn btn-gold" id="btn-pay-dep">Đặt cọc giữ chỗ (${formatVND(depAmt)})</button>` : ''}
+                ${myPart && paidAmt === 0 && !['CANCELLED', 'COMPLETED', 'EXPIRED'].includes(roomStUpper) ? `<button class="btn btn-gold" id="btn-pay-dep">Đặt cọc giữ chỗ (${formatVND(depAmt)})</button>` : ''}
                 ${myPart && paidAmt > 0 && remaining > 0 && canPayRemaining ? `<button class="btn btn-gold" id="btn-pay-rem">Thanh toán phần còn lại (${formatVND(remaining)})</button>` : ''}
                 ${myPart && paidAmt > 0 && remaining > 0 && !canPayRemaining && roomStUpper === 'FORMING' ? `<div class="v-badge v-badge-gold" style="justify-content:center;padding:10px;white-space:normal;text-align:center;">Đã cọc giữ chỗ — Phần còn lại sẽ mở thanh toán sau khi đủ người &amp; chốt ca (hoặc tại quán)</div>` : ''}
                 ${myPart && remaining === 0 && paidAmt > 0 ? `<div class="v-badge v-badge-green" style="justify-content:center;padding:10px;">Hóa đơn đã hoàn tất 100%</div>` : ''}

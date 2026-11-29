@@ -36,23 +36,12 @@ class PaymentApiTest extends TestCase
     {
         $pdo = DatabaseConnection::getInstance();
 
-        // 1. Tìm hoặc tạo room participant cho User 3 trong Room 1
-        $pStmt = $pdo->prepare('SELECT `id` FROM `room_participants` WHERE `game_room_id` = 1 AND `user_id` = 3 LIMIT 1');
-        $pStmt->execute();
-        $participantId = $pStmt->fetchColumn();
-
-        if ($participantId === false) {
-            $insPart = $pdo->prepare('INSERT INTO `room_participants` (`game_room_id`, `user_id`, `status`, `joined_at`, `created_at`, `updated_at`) VALUES (1, 3, \'PENDING_DEPOSIT\', NOW(), NOW(), NOW())');
-            $insPart->execute();
-            $participantId = (int) $pdo->lastInsertId();
-        } else {
-            $participantId = (int) $participantId;
-            $pdo->exec("UPDATE `room_participants` SET `status` = 'PENDING_DEPOSIT' WHERE `id` = {$participantId}");
-        }
-
-        // Dọn sạch payment cũ của participant này nếu có để đảm bảo test độc lập
-        $pdo->exec("DELETE FROM `payment_transactions` WHERE `player_payment_id` IN (SELECT `id` FROM `player_payments` WHERE `room_participant_id` = {$participantId})");
-        $pdo->exec("DELETE FROM `player_payments` WHERE `room_participant_id` = {$participantId}");
+        // 1. Tạo phòng FORMING sạch và participant cho User 3 để kiểm thử độc lập (không gắn vào phòng đã CANCELLED)
+        $pdo->exec("INSERT INTO `game_rooms` (`game_id`, `game_configuration_id`, `creator_id`, `title`, `min_players`, `max_players`, `total_players`, `status`, `formation_deadline_at`, `created_at`, `updated_at`) VALUES (1, 1, 3, 'Phòng test Payment API', 4, 8, 1, 'FORMING', DATE_ADD(NOW(), INTERVAL 3 DAY), NOW(), NOW())");
+        $roomId = (int) $pdo->lastInsertId();
+        $insPart = $pdo->prepare('INSERT INTO `room_participants` (`game_room_id`, `user_id`, `status`, `joined_at`, `created_at`, `updated_at`) VALUES (:rid, 3, \'PENDING_DEPOSIT\', NOW(), NOW(), NOW())');
+        $insPart->execute([':rid' => $roomId]);
+        $participantId = (int) $pdo->lastInsertId();
 
         // 2. Tạo payment record trị giá 300,000 VNĐ
         $paymentId = $this->paymentRepo->createPayment([

@@ -54,6 +54,14 @@ class PaymentRefundRequestController
         }
 
         $body = $request->getBodyParams();
+        $allowForceTop = ($roleCode === 'ADMIN' && !empty($body['force_refund']));
+        if (strtoupper(trim((string) ($payment['participant_cancel_reason'] ?? ''))) === 'NO_SHOW_FORFEITED' && !$allowForceTop) {
+            return Response::fail(
+                'Khoản tiền cọc này đã bị tịch thu do vắng mặt (No-show) theo quy chế, không đủ điều kiện yêu cầu hoàn tiền.',
+                'DEPOSIT_FORFEITED_NO_SHOW',
+                422
+            );
+        }
         $reason = trim((string) ($body['reason'] ?? ''));
         if ($reason === '') {
             return Response::fail('Vui lòng nhập rõ lý do yêu cầu hoàn tiền.', 'VALIDATION_ERROR', 422);
@@ -130,6 +138,24 @@ class PaymentRefundRequestController
                         }
                         return Response::fail(
                             'Chỉ có thể yêu cầu hoàn tiền trước giờ chơi ít nhất 24 giờ',
+                            'REFUND_WINDOW_EXPIRED',
+                            422
+                        );
+                    }
+                }
+            } else {
+                // Chưa có dòng sessions: nếu phòng chưa bị hủy và có target_time_slot thì vẫn kiểm tra mốc 24h
+                $allowForceRefund = ($roleCode === 'ADMIN' && !empty($body['force_refund']));
+                $rmStUpper = strtoupper((string) ($payment['room_status'] ?? ''));
+                $targetSlotRaw = trim((string) ($payment['target_time_slot'] ?? ''));
+                if ($rmStUpper !== 'CANCELLED' && $targetSlotRaw !== '' && strtotime($targetSlotRaw) !== false) {
+                    $diffHours = (strtotime($targetSlotRaw) - time()) / 3600;
+                    if ($diffHours < 24 && !$allowForceRefund) {
+                        if ($startedTx && $this->pdo->inTransaction()) {
+                            $this->pdo->rollBack();
+                        }
+                        return Response::fail(
+                            'Chỉ có thể yêu cầu hoàn tiền trước giờ chơi dự kiến ít nhất 24 giờ',
                             'REFUND_WINDOW_EXPIRED',
                             422
                         );
@@ -214,6 +240,7 @@ class PaymentRefundRequestController
                 INNER JOIN `room_participants` rp ON rp.`id` = p.`room_participant_id`
                 WHERE rp.`game_room_id` = :room_id AND rp.`user_id` = :user_id
                   AND rp.`status` IN (\'PENDING_DEPOSIT\', \'DEPOSITED\', \'LEAVE_REQUESTED\', \'LEFT\', \'CANCELLED_BY_ADMIN\', \'CANCELLED_UNPAID\')
+                  AND COALESCE(rp.`cancel_reason`, \'\') != \'NO_SHOW_FORFEITED\'
                   AND p.`status` != \'CANCELLED\'
                   AND p.`paid_amount` > 0
                   AND NOT EXISTS (
@@ -228,6 +255,20 @@ class PaymentRefundRequestController
             $paymentIds = array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN));
 
             if (empty($paymentIds)) {
+                $forfeitChk = $this->pdo->prepare(
+                    "SELECT 1 FROM `room_participants`
+                     WHERE `game_room_id` = :room_id AND `user_id` = :user_id
+                       AND `cancel_reason` = 'NO_SHOW_FORFEITED'
+                     LIMIT 1"
+                );
+                $forfeitChk->execute([':room_id' => $roomId, ':user_id' => (int) $auth['id']]);
+                if ($forfeitChk->fetchColumn() !== false) {
+                    return Response::fail(
+                        'Tiền cọc của bạn cho phòng này đã bị tịch thu do vắng mặt (No-show), không thể gửi yêu cầu hoàn tiền.',
+                        'DEPOSIT_FORFEITED_NO_SHOW',
+                        422
+                    );
+                }
                 $prevRefStmt = $this->pdo->prepare(
                     'SELECT r.`status` FROM `refunds` r
                      INNER JOIN `player_payments` p ON p.`id` = r.`player_payment_id`

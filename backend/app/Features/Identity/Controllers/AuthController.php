@@ -402,12 +402,14 @@ class AuthController
                     gr.`min_players`,
                     gr.`max_players`,
                     gr.`total_players`,
+                    gr.`target_time_slot`,
                     g.`id` AS `game_id`,
                     g.`name` AS `game_name`,
                     g.`image_url` AS `game_image`,
                     g.`duration_minutes`,
                     rp.`id` AS `participant_id`,
                     rp.`status` AS `participant_status`,
+                    rp.`cancel_reason` AS `participant_cancel_reason`,
                     rp.`joined_at`,
                     (SELECT COUNT(*) FROM `room_participants` p2 
                      WHERE p2.`game_room_id` = gr.`id` 
@@ -485,14 +487,21 @@ class AuthController
         foreach ($rooms as &$r) {
             $paid = (int) ($r['paid_amount'] ?? 0);
             $refStatus = $r['refund_status'] ?? null;
-            $startAt = !empty($r['session_start_at']) ? strtotime((string) $r['session_start_at']) : null;
+            $rawTimeForDiff = !empty($r['session_start_at'])
+                ? (string) $r['session_start_at']
+                : trim((string) ($r['target_time_slot'] ?? ''));
+            $startAt = ($rawTimeForDiff !== '' && strtotime($rawTimeForDiff) !== false) ? strtotime($rawTimeForDiff) : null;
             $diffHours = $startAt !== null ? ($startAt - $now) / 3600 : null;
+            $isNoShowForfeited = strtoupper(trim((string) ($r['participant_cancel_reason'] ?? ''))) === 'NO_SHOW_FORFEITED';
 
             $canRefund = false;
             $refundHint = '';
 
             if ($refStatus === 'COMPLETED') {
                 $refundHint = 'Đã hoàn tất chuyển tiền cọc về tài khoản';
+            } elseif ($isNoShowForfeited) {
+                $canRefund = false;
+                $refundHint = 'Tiền cọc đã bị tịch thu do vắng mặt (No-show) theo quy chế';
             } elseif ($paid > 0) {
                 if ($refStatus === 'PENDING') {
                     $refundHint = 'Đang chờ Quản trị viên phê duyệt hoàn tiền';

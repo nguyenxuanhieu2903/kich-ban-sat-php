@@ -76,9 +76,9 @@ class SchedulingController
             return Response::fail('Vui lòng chọn thời gian bắt đầu', 'VALIDATION_ERROR', 422);
         }
 
-        // Lấy thời lượng chuẩn của kịch bản phòng chơi
+        // Lấy thông tin phòng và thời lượng chuẩn của kịch bản
         $gameStmt = $this->pdo->prepare(
-            'SELECT g.`name`, g.`duration_minutes` FROM `game_rooms` gr 
+            'SELECT gr.`status` AS `room_status`, g.`name`, g.`duration_minutes` FROM `game_rooms` gr 
              INNER JOIN `games` g ON g.`id` = gr.`game_id` 
              WHERE gr.`id` = :room_id LIMIT 1'
         );
@@ -86,22 +86,43 @@ class SchedulingController
         $gameStmt->execute();
         $gameInfo = $gameStmt->fetch(PDO::FETCH_ASSOC);
 
-        $gameDuration = $gameInfo ? (int) $gameInfo['duration_minutes'] : 240;
+        if ($gameInfo === false) {
+            return Response::fail('Không tìm thấy phòng chơi yêu cầu', 'ROOM_NOT_FOUND', 404);
+        }
+        $propRoomStatus = strtoupper((string) ($gameInfo['room_status'] ?? ''));
+        if (in_array($propRoomStatus, ['CANCELLED', 'COMPLETED', 'EXPIRED', 'IN_PROGRESS'], true)) {
+            return Response::fail(
+                'Phòng chơi hiện đang diễn ra hoặc đã đóng (Trạng thái: ' . $propRoomStatus . '), không thể tạo đề xuất lịch mới',
+                'INVALID_ROOM_STATUS',
+                409
+            );
+        }
+
+        $gameDuration = (int) ($gameInfo['duration_minutes'] ?? 240);
         if ($gameDuration <= 0) {
             $gameDuration = 240;
         }
 
         // Tự động tính thời gian kết thúc dựa trên thời lượng chuẩn của kịch bản nếu không truyền hoặc để trống
-        if ($endAt === '') {
-            $endAt = date('Y-m-d H:i:s', strtotime($startAt . " +{$gameDuration} minutes"));
+        $startTs = strtotime($startAt);
+        if ($startTs === false) {
+            return Response::fail('Định dạng thời gian bắt đầu không hợp lệ', 'VALIDATION_ERROR', 422);
         }
-
-        if (strtotime($startAt) >= strtotime($endAt)) {
+        if ($endAt === '') {
+            $endAt = date('Y-m-d H:i:s', $startTs + $gameDuration * 60);
+        }
+        $endTs = strtotime($endAt);
+        if ($endTs === false || $startTs >= $endTs) {
             return Response::fail('Thời gian bắt đầu phải trước thời gian kết thúc', 'VALIDATION_ERROR', 422);
         }
 
-        if (strtotime($startAt) <= time()) {
+        if ($startTs <= time()) {
             return Response::fail('Thời gian đề xuất chơi phải ở trong tương lai', 'VALIDATION_ERROR', 422);
+        }
+
+        $slotMinutesOfDay = ((int) date('H', $startTs)) * 60 + ((int) date('i', $startTs));
+        if ($slotMinutesOfDay < (9 * 60) || $slotMinutesOfDay > (21 * 60)) {
+            return Response::fail('Giờ bắt đầu đề xuất phải nằm trong khung giờ mở cửa từ 09:00 đến 21:00', 'VALIDATION_ERROR', 422);
         }
 
         // Kiểm tra thời lượng chơi tối thiểu (ít nhất 60 phút để đảm bảo tiến trình kịch bản)
@@ -337,10 +358,15 @@ class SchedulingController
 
             $roomId = (int) $proposal['game_room_id'];
 
-            // Khóa game_room FOR UPDATE
+            // Khóa game_room FOR UPDATE & kiểm tra trạng thái phòng
             $roomLock = $this->pdo->prepare('SELECT `id`, `status` FROM `game_rooms` WHERE `id` = :room_id FOR UPDATE');
             $roomLock->bindValue(':room_id', $roomId, PDO::PARAM_INT);
             $roomLock->execute();
+            $lockedRoom = $roomLock->fetch(PDO::FETCH_ASSOC);
+            if ($lockedRoom === false || in_array(strtoupper((string) ($lockedRoom['status'] ?? '')), ['CANCELLED', 'COMPLETED', 'EXPIRED', 'IN_PROGRESS'], true)) {
+                $this->pdo->rollBack();
+                return Response::fail('Phòng chơi đã đóng hoặc đang diễn ra, không thể biểu quyết lịch', 'INVALID_ROOM_STATUS', 409);
+            }
 
             // Lấy participant của user trong phòng
             $partStmt = $this->pdo->prepare(
@@ -450,9 +476,15 @@ class SchedulingController
 
             // Nếu đạt Quorum >= 80% thành viên ACCEPTED và đủ số người tối thiểu -> Chốt session
             if ($acceptedCount >= $quorumThreshold && $totalActive > 0 && $hasEnoughPlayers) {
-                $proposalConfirmed = true;
                 $startAt = (string) $proposal['proposed_start_at'];
                 $endAt = (string) $proposal['proposed_end_at'];
+                if (strtotime($startAt) !== false && strtotime($startAt) <= time()) {
+                    $this->pdo->prepare('UPDATE `schedule_proposals` SET `status` = \'EXPIRED\' WHERE `id` = :id')
+                        ->execute([':id' => $proposalId]);
+                    $this->pdo->commit();
+                    return Response::fail('Khung giờ đề xuất này đã trôi qua, không thể chốt lịch. Vui lòng tạo đề xuất khung giờ mới.', 'PROPOSAL_TIME_EXPIRED', 422);
+                }
+                $proposalConfirmed = true;
 
                 // Kiểm tra đã có session cho phòng này chưa
                 $sessCheck = $this->pdo->prepare('SELECT `id`, `venue_id`, `physical_room_id` FROM `sessions` WHERE `game_room_id` = :room_id LIMIT 1');
@@ -683,6 +715,15 @@ class SchedulingController
             $startAt = (string) $proposal['proposed_start_at'];
             $endAt = (string) $proposal['proposed_end_at'];
 
+            // Chặn phê duyệt đề xuất có thời gian đã trôi qua
+            $propStartTs = strtotime($startAt);
+            if ($propStartTs === false || $propStartTs <= time()) {
+                $this->pdo->prepare("UPDATE `schedule_proposals` SET `status` = 'EXPIRED' WHERE `id` = :id")
+                    ->execute([':id' => $proposalId]);
+                $this->pdo->commit();
+                return Response::fail('Khung giờ của đề xuất lịch này đã qua, không thể phê duyệt lịch trong quá khứ', 'PROPOSAL_TIME_EXPIRED', 422);
+            }
+
             // Khóa game_room FOR UPDATE
             $rStmt = $this->pdo->prepare(
                 'SELECT `id`, `title`, `status`, `creator_id`, `max_players`, `total_players`, `price_details`
@@ -695,6 +736,11 @@ class SchedulingController
             if ($room === false) {
                 $this->pdo->rollBack();
                 return Response::fail('Không tìm thấy phòng chơi liên kết', 'ROOM_NOT_FOUND', 404);
+            }
+            $approveRoomStatus = strtoupper((string) ($room['status'] ?? ''));
+            if (in_array($approveRoomStatus, ['CANCELLED', 'COMPLETED', 'EXPIRED', 'IN_PROGRESS'], true)) {
+                $this->pdo->rollBack();
+                return Response::fail('Phòng chơi đã đóng hoặc đang diễn ra, không thể phê duyệt đề xuất lịch', 'INVALID_ROOM_STATUS', 409);
             }
 
             // Đếm tổng sĩ số thực tế (gồm cả nhóm đặt nhiều ghế) bằng RoomSeatHelper
@@ -712,7 +758,19 @@ class SchedulingController
             $physicalRoomId = (int) ($body['physical_room_id'] ?? 0);
             $venueId = (int) ($body['venue_id'] ?? 0);
 
-            if ($physicalRoomId > 0 && $venueId > 0) {
+            if ($physicalRoomId > 0) {
+                $prCheck = $this->pdo->prepare('SELECT `id`, `venue_id`, `name`, `capacity`, `status`, `is_maintenance` FROM `physical_rooms` WHERE `id` = :prid LIMIT 1');
+                $prCheck->execute([':prid' => $physicalRoomId]);
+                $prInfo = $prCheck->fetch(PDO::FETCH_ASSOC);
+                if ($prInfo === false || strtoupper((string) ($prInfo['status'] ?? '')) !== 'ACTIVE' || !empty($prInfo['is_maintenance'])) {
+                    $this->pdo->rollBack();
+                    return Response::fail('Phòng vật lý được chọn không tồn tại hoặc đang bảo trì', 'PHYSICAL_ROOM_UNAVAILABLE', 422);
+                }
+                if ((int) $prInfo['capacity'] < $occupiedSeats) {
+                    $this->pdo->rollBack();
+                    return Response::fail("Phòng vật lý '{$prInfo['name']}' chỉ chứa {$prInfo['capacity']} chỗ, không đủ cho {$occupiedSeats} người chơi", 'INSUFFICIENT_ROOM_CAPACITY', 422);
+                }
+                $venueId = (int) $prInfo['venue_id'];
                 $conflict = $this->schedRepo->hasPhysicalRoomConflict($physicalRoomId, date('Y-m-d', strtotime($startAt)), date('H:i:s', strtotime($startAt)), date('H:i:s', strtotime($endAt)));
                 if ($conflict) {
                     $this->pdo->rollBack();
@@ -740,7 +798,7 @@ class SchedulingController
                 $venueId = (int) $availableRoom['venue_id'];
             }
 
-            // 2. Xác định hoặc phân công Quản trò (DM)
+            // 2. Xác định hoặc phân công Quản trò (DM) — kiểm tra hợp lệ & chống trùng lịch
             $callerRole = strtoupper((string) ($auth['role_code'] ?? 'ADMIN'));
             $dmUserId = (int) ($body['dm_user_id'] ?? 0);
 
@@ -773,6 +831,29 @@ class SchedulingController
                     }
                 }
             }
+
+            $dmCheckUser = $this->pdo->prepare(
+                "SELECT u.`id`, u.`status`, r.`code` AS `role_code`
+                 FROM `users` u INNER JOIN `roles` r ON r.`id` = u.`role_id`
+                 WHERE u.`id` = :uid LIMIT 1"
+            );
+            $dmCheckUser->execute([':uid' => $dmUserId]);
+            $dmUserRow = $dmCheckUser->fetch(PDO::FETCH_ASSOC);
+            if ($dmUserRow === false || strtoupper((string) ($dmUserRow['status'] ?? '')) !== 'ACTIVE' || !in_array(strtoupper((string) ($dmUserRow['role_code'] ?? '')), ['DM', 'ADMIN'], true)) {
+                $this->pdo->rollBack();
+                return Response::fail('Quản trò được chọn không hợp lệ hoặc đang bị khóa', 'INVALID_DM', 422);
+            }
+            if ($this->schedRepo->hasDmScheduleConflict($dmUserId, $startAt, $endAt, $roomId, 30)) {
+                $this->pdo->rollBack();
+                return Response::fail('Quản trò được chọn đã có ca trùng khung giờ hoặc vi phạm khoảng đệm nghỉ 30 phút', 'DM_SCHEDULE_CONFLICT', 409);
+            }
+
+            // Thu hồi các phân công DM khác đang PENDING/ACCEPTED trên phòng này để tránh 2 DM cùng nhận 1 phòng
+            $this->pdo->prepare(
+                "UPDATE `dm_assignments`
+                 SET `status` = 'REVOKED', `reason` = 'Cập nhật phân công khi phê duyệt lịch', `revoked_at` = NOW(), `updated_at` = NOW()
+                 WHERE `game_room_id` = :room_id AND `dm_user_id` != :dm_user_id AND `status` IN ('PENDING', 'ACCEPTED')"
+            )->execute([':room_id' => $roomId, ':dm_user_id' => $dmUserId]);
 
             // Tạo hoặc cập nhật dm_assignments
             $dmAssignStmt = $this->pdo->prepare(

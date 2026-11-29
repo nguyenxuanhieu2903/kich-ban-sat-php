@@ -25,8 +25,8 @@ class BackgroundJobTest extends TestCase
 
     public function testFormationTimeoutCancelsUnderpopulatedRoom(): void
     {
-        // 1. Tạo phòng đã quá hạn gom người và chưa đủ min_players (6 người)
-        $this->pdo->exec("INSERT INTO `game_rooms` (`game_id`, `game_configuration_id`, `creator_id`, `title`, `min_players`, `max_players`, `status`, `formation_deadline_at`, `created_at`, `updated_at`) VALUES (1, 1, 3, 'Phòng test formation timeout', 6, 8, 'FORMING', DATE_SUB(NOW(), INTERVAL 2 HOUR), NOW(), NOW())");
+        // 1. Tạo phòng đã quá hạn gom người và chưa đủ min_players (6 người, hiện mới 1 người)
+        $this->pdo->exec("INSERT INTO `game_rooms` (`game_id`, `game_configuration_id`, `creator_id`, `title`, `min_players`, `max_players`, `total_players`, `status`, `formation_deadline_at`, `created_at`, `updated_at`) VALUES (1, 1, 3, 'Phòng test formation timeout', 6, 8, 1, 'FORMING', DATE_SUB(NOW(), INTERVAL 2 HOUR), NOW(), NOW())");
         $roomId = (int) $this->pdo->lastInsertId();
 
         $this->pdo->exec("INSERT INTO `room_participants` (`game_room_id`, `user_id`, `status`, `joined_at`, `created_at`, `updated_at`) VALUES ({$roomId}, 3, 'PENDING_DEPOSIT', NOW(), NOW(), NOW())");

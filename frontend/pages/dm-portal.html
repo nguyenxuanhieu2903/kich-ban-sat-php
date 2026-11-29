@@ -96,6 +96,15 @@
           return;
         }
 
+        // Kiểm tra DM hiện có đang điều hành ca nào ở trạng thái IN_PROGRESS (kể cả chờ tất toán) hay không
+        const activeRunningShift = list.find((item) => {
+          const st = String(item.session_status || item.room_status || '').toUpperCase();
+          const rSt = String(item.room_status || '').toUpperCase();
+          return item.status === 'ACCEPTED'
+            && st === 'IN_PROGRESS'
+            && !['COMPLETED', 'CANCELLED'].includes(rSt);
+        }) || null;
+
         tbody.innerHTML = list.map((a) => {
           const sessId = a.session_id || a.game_room_id;
           const sessStatus = a.session_status || a.room_status || 'SCHEDULED';
@@ -104,9 +113,11 @@
           const minP = Number(a.min_players ?? 4);
           const maxP = Number(a.max_players ?? 8);
           const enoughPlayers = Boolean(a.has_enough_players ?? (curP >= minP));
-          const isClosedRoom = sessStatus === 'COMPLETED' || sessStatus === 'CANCELLED' || a.room_status === 'CANCELLED' || a.room_status === 'COMPLETED';
+          const isClosedRoom = sessStatus === 'COMPLETED' || sessStatus === 'CANCELLED' || a.room_status === 'CANCELLED' || a.room_status === 'COMPLETED' || a.room_status === 'EXPIRED';
+          const isExpiredShift = Boolean(a.is_expired) && !isClosedRoom && sessStatus !== 'IN_PROGRESS';
           const isGameplayFinished = Boolean(a.gameplay_finished || (sessStatus === 'IN_PROGRESS' && a.completed_at));
-          const cardTone = sessStatus === 'IN_PROGRESS' ? 'is-running' : isClosedRoom ? 'is-closed' : (a.status === 'ACCEPTED' ? 'is-ready' : '');
+          const blockedByOtherActive = Boolean(activeRunningShift && Number(activeRunningShift.game_room_id) !== Number(a.game_room_id));
+          const cardTone = sessStatus === 'IN_PROGRESS' ? 'is-running' : (isClosedRoom || isExpiredShift) ? 'is-closed' : (a.status === 'ACCEPTED' ? 'is-ready' : '');
 
           return `
             <article class="dm-shift-card ${cardTone}">
@@ -124,7 +135,7 @@
                 </div>
                 <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
                   <span class="v-badge ${a.status === 'ACCEPTED' ? 'v-badge-green' : a.status === 'REJECTED' || a.status === 'REVOKED' ? 'v-badge-crimson' : 'v-badge-gold'}">${escapeHtml(formatDmAssignmentStatus(a.status))}</span>
-                  <span class="v-badge ${isGameplayFinished ? 'v-badge-gold' : sessStatus === 'IN_PROGRESS' ? 'v-badge-crimson' : sessStatus === 'COMPLETED' ? 'v-badge-green' : 'v-badge-muted'}">${escapeHtml(isGameplayFinished ? 'Chờ tất toán tại quầy' : formatRoomStatus(sessStatus))}</span>
+                  <span class="v-badge ${isExpiredShift ? 'v-badge-crimson' : isGameplayFinished ? 'v-badge-gold' : sessStatus === 'IN_PROGRESS' ? 'v-badge-crimson' : sessStatus === 'COMPLETED' ? 'v-badge-green' : 'v-badge-muted'}">${escapeHtml(isExpiredShift ? 'Đã quá giờ hẹn' : isGameplayFinished ? 'Chờ tất toán tại quầy' : formatRoomStatus(sessStatus))}</span>
                 </div>
               </div>
               ${isGameplayFinished && !isClosedRoom ? `
@@ -135,15 +146,20 @@
 
               <div class="dispatch-actions-row">
                 <a href="./room-detail.html?id=${encodeURIComponent(a.game_room_id)}" class="btn btn-ghost btn-sm" style="margin-right:auto;">Xem chi tiết phòng</a>
-                ${a.status === 'PENDING' && !isClosedRoom ? `
+                ${isExpiredShift ? `
+                  <span class="text-muted" style="font-size:0.82rem;">Ca trực đã quá giờ hẹn — không thể nhận hoặc bắt đầu.</span>
+                ` : ''}
+                ${a.status === 'PENDING' && !isClosedRoom && !isExpiredShift ? `
                   <button class="btn btn-ghost btn-sm" data-reject="${a.id}">Từ chối ca</button>
                   <button class="btn btn-gold btn-sm" data-accept="${a.id}">Nhận ca ngay</button>
                 ` : ''}
-                ${a.status === 'ACCEPTED' && sessStatus !== 'IN_PROGRESS' && !isClosedRoom ? `
+                ${a.status === 'ACCEPTED' && sessStatus !== 'IN_PROGRESS' && !isClosedRoom && !isExpiredShift ? `
                   <button class="btn btn-ghost btn-sm" data-noshow="${sessId}" data-noshow-room="${a.game_room_id}" data-noshow-title="${escapeHtml(a.room_title || a.game_name || '')}">Báo vắng mặt</button>
-                  ${enoughPlayers
-                    ? `<button class="btn btn-gold btn-sm" data-start="${sessId}">Bắt đầu buổi chơi</button>`
-                    : `<button class="btn btn-ghost btn-sm" disabled title="Chưa đủ người chơi tối thiểu (${curP}/${minP})" style="opacity:0.55;cursor:not-allowed;">Chưa đủ người (${curP}/${minP})</button>`}
+                  ${!enoughPlayers
+                    ? `<button class="btn btn-ghost btn-sm" disabled title="Chưa đủ người chơi tối thiểu (${curP}/${minP})" style="opacity:0.55;cursor:not-allowed;">Chưa đủ người (${curP}/${minP})</button>`
+                    : blockedByOtherActive
+                      ? `<button class="btn btn-ghost btn-sm" disabled title="Cần hoàn tất và tất toán ca phòng #${activeRunningShift.game_room_id} trước khi bắt đầu ca mới" style="opacity:0.55;cursor:not-allowed;">Đang bận ca phòng #${activeRunningShift.game_room_id}</button>`
+                      : `<button class="btn btn-gold btn-sm" data-start="${sessId}">Bắt đầu buổi chơi</button>`}
                 ` : ''}
                 ${a.status === 'ACCEPTED' && sessStatus === 'IN_PROGRESS' && !isClosedRoom && !isGameplayFinished ? `
                   <button class="btn btn-ghost btn-sm" data-notes="${sessId}">Ghi chú / Sự cố</button>

@@ -57,8 +57,8 @@ class AdminGameRoomController
             return Response::fail('Phòng chơi không tồn tại', 'ROOM_NOT_FOUND', 404);
         }
 
-        if (in_array($room['status'], ['CANCELLED', 'COMPLETED'], true)) {
-            return Response::fail('Phòng chơi đã ở trạng thái kết thúc (Trạng thái: ' . $room['status'] . ')', 'INVALID_ROOM_STATUS', 400);
+        if (in_array(strtoupper((string) ($room['status'] ?? '')), ['CANCELLED', 'COMPLETED', 'EXPIRED'], true)) {
+            return Response::fail('Phòng chơi đã ở trạng thái kết thúc hoặc hết hạn (Trạng thái: ' . $room['status'] . ')', 'INVALID_ROOM_STATUS', 400);
         }
 
         // 2. Lấy thông tin Session nếu có để đánh giá mốc 24 giờ
@@ -106,7 +106,15 @@ class AdminGameRoomController
                 $upSess->execute();
             }
 
-            // 5. Cập nhật room_participants
+            // 5. Lưu lại danh sách thành viên đang hoạt động trước khi hủy (chỉ hoàn tiền cho người thực sự đang trong phòng, không hoàn cho người đã tự rời/vắng mặt)
+            $activePartIdStmt = $this->pdo->prepare(
+                'SELECT `id` FROM `room_participants`
+                 WHERE `game_room_id` = :room_id AND `status` IN (\'PENDING_DEPOSIT\', \'DEPOSITED\', \'LEAVE_REQUESTED\')'
+            );
+            $activePartIdStmt->bindValue(':room_id', $roomId, PDO::PARAM_INT);
+            $activePartIdStmt->execute();
+            $eligibleParticipantIds = array_map('intval', $activePartIdStmt->fetchAll(PDO::FETCH_COLUMN));
+
             $upParts = $this->pdo->prepare(
                 'UPDATE `room_participants`
                  SET `status` = \'CANCELLED_BY_ADMIN\', `cancelled_at` = NOW(), `cancel_reason` = :reason, `updated_at` = NOW()
@@ -116,16 +124,24 @@ class AdminGameRoomController
             $upParts->bindValue(':room_id', $roomId, PDO::PARAM_INT);
             $upParts->execute();
 
-            // 6. Xử lý hoàn tiền cho các khoản thanh toán đã nạp tiền (paid_amount > 0)
-            $payStmt = $this->pdo->prepare(
-                'SELECT p.`id`, p.`room_participant_id`, p.`paid_amount`, rp.`user_id`
-                 FROM `player_payments` p
-                 INNER JOIN `room_participants` rp ON rp.`id` = p.`room_participant_id`
-                 WHERE rp.`game_room_id` = :room_id AND p.`paid_amount` > 0'
-            );
-            $payStmt->bindValue(':room_id', $roomId, PDO::PARAM_INT);
-            $payStmt->execute();
-            $paidList = $payStmt->fetchAll(PDO::FETCH_ASSOC);
+            // 6. Xử lý hoàn tiền cho các khoản thanh toán hợp lệ (status != CANCELLED) của thành viên đang trong phòng
+            $paidList = [];
+            if (!empty($eligibleParticipantIds)) {
+                $inPh = implode(',', array_fill(0, count($eligibleParticipantIds), '?'));
+                $payStmt = $this->pdo->prepare(
+                    "SELECT p.`id`, p.`room_participant_id`, p.`paid_amount`, rp.`user_id`
+                     FROM `player_payments` p
+                     INNER JOIN `room_participants` rp ON rp.`id` = p.`room_participant_id`
+                     WHERE rp.`id` IN ({$inPh})
+                       AND p.`status` != 'CANCELLED'
+                       AND p.`paid_amount` > 0"
+                );
+                foreach ($eligibleParticipantIds as $idx => $epid) {
+                    $payStmt->bindValue($idx + 1, $epid, PDO::PARAM_INT);
+                }
+                $payStmt->execute();
+                $paidList = $payStmt->fetchAll(PDO::FETCH_ASSOC);
+            }
 
             $refundRecords = [];
             $insRef = $this->pdo->prepare(

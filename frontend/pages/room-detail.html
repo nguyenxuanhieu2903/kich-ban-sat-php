@@ -119,8 +119,8 @@
                       <select id="rd-join-seats" class="portal-select" style="min-width:190px;">${joinSeatOptions.join('')}</select>
                       <button class="btn btn-gold btn-sm" id="btn-join-room">Tham gia phòng này</button>
                     ` : ''}
-                    ${myPart && myPart.status !== 'DEPOSITED' && room.status !== 'CANCELLED' && room.status !== 'COMPLETED' ? `<button class="btn btn-gold btn-sm" id="btn-deposit-now">Thanh toán cọc giữ chỗ (${myDepAmt.toLocaleString('vi-VN')} đ)</button>` : ''}
-                    ${myPart ? `<button class="btn btn-ghost btn-sm" id="btn-leave-room">Hủy / Rời phòng</button>` : ''}
+                    ${myPart && myPart.status !== 'DEPOSITED' && !['CANCELLED', 'COMPLETED', 'EXPIRED'].includes(String(room.status || '').toUpperCase()) ? `<button class="btn btn-gold btn-sm" id="btn-deposit-now">Thanh toán cọc giữ chỗ (${myDepAmt.toLocaleString('vi-VN')} đ)</button>` : ''}
+                    ${myPart && !['IN_PROGRESS', 'COMPLETED', 'CANCELLED', 'EXPIRED'].includes(String(room.status || '').toUpperCase()) ? `<button class="btn btn-ghost btn-sm" id="btn-leave-room">Hủy / Rời phòng</button>` : ''}
                   </div>
                 ` : `
                   <p class="text-muted" style="margin-top:14px;font-size:0.84rem;">Chế độ điều phối dành cho ${sessionInfo?.role === 'admin' ? 'Quản trị viên' : 'Quản trò'} — không phát sinh thao tác tham gia hoặc đặt cọc cá nhân.</p>

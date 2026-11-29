@@ -137,15 +137,18 @@ class PricingCalculationApiTest extends TestCase
 
     public function testStudentDiscountAppliesOnlyToVerifiedStudents(): void
     {
-        $_SESSION['user_id'] = 3;
+        $_SESSION['user_id'] = 7;
         $pdo = \App\Infrastructure\Database\DatabaseConnection::getInstance();
 
-        // Đảm bảo User 3 là student_verified = 1
-        $pdo->exec('UPDATE `users` SET `student_verified` = 1 WHERE `id` = 3');
+        // Tạo phòng độc lập có User 7 (student_verified = 1) để không phụ thuộc trạng thái seed phòng #1
+        $pdo->exec('UPDATE `users` SET `student_verified` = 1 WHERE `id` = 7');
+        $pdo->exec("INSERT INTO `game_rooms` (`game_id`, `game_configuration_id`, `creator_id`, `title`, `min_players`, `max_players`, `total_players`, `status`, `formation_deadline_at`, `created_at`, `updated_at`) VALUES (1, 1, 7, 'Phòng Test HSSV Pricing', 4, 8, 1, 'FORMING', DATE_ADD(NOW(), INTERVAL 3 DAY), NOW(), NOW())");
+        $roomId = (int) $pdo->lastInsertId();
+        $pdo->exec("INSERT INTO `room_participants` (`game_room_id`, `user_id`, `status`, `joined_at`, `created_at`, `updated_at`) VALUES ({$roomId}, 7, 'DEPOSITED', NOW(), NOW(), NOW())");
 
         $req = new Request(
             method: 'POST',
-            path: '/api/v1/rooms/1/calculate-price',
+            path: "/api/v1/rooms/{$roomId}/calculate-price",
             queryParams: [],
             bodyParams: [
                 'play_time' => '2026-11-25 14:00:00', // Thứ 4 (trong khoảng Mon-Thu 09:00-19:00 của HSSV_20000)
