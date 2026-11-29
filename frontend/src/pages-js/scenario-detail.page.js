@@ -45,7 +45,7 @@ function renderDetail(script, isHidden = false) {
   document.title = `${title} | Kịch Bản Sát`;
 
   // Xử lý đường dẫn ảnh tương đối từ thư mục pages/
-  const posterFile = (script.poster || script.image || '').split('/').pop();
+  const posterFile = (script.poster || script.image || '').trim().split('/').pop().trim();
   const posterUrl = posterFile
     ? `../src/assets/images/${encodeURIComponent(posterFile)}`
     : `https://placehold.co/400x600/181512/d4af37?text=${encodeURIComponent(title)}`;
@@ -93,7 +93,6 @@ function renderDetail(script, isHidden = false) {
       </div>
 
       <div class="detail-info-box">
-        <div class="section-kicker">KỊCH BẢN SUY LUẬN PHÁ ÁN</div>
         <h1 class="detail-title">
           ${safeTitle}
           ${script.isBestSeller ? `<span class="detail-subtitle">(Bán chạy nhất)</span>` : ''}
@@ -148,7 +147,6 @@ function renderHiddenUnavailable() {
   document.title = 'Kịch bản không khả dụng | Kịch Bản Sát';
   container.innerHTML = `
     <div id="hidden-script-notice" style="max-width:680px;margin:48px auto;padding:28px;border-radius:12px;background:rgba(139,30,30,0.14);border:1px solid #8B1E1E;color:#F5F2EB;text-align:center;">
-      <div class="section-kicker" style="margin-bottom:8px;">THÔNG BÁO HỆ THỐNG</div>
       <h1 style="font-family:var(--font-display);font-size:1.8rem;margin:0 0 12px;color:#E8B955;">Kịch Bản Đang Tạm Ẩn</h1>
       <p style="font-size:0.96rem;line-height:1.6;margin:0 0 22px;">
         Kịch bản này hiện đã được Quản trị viên ẩn khỏi kho kịch bản công khai và không nhận đặt phòng mới. Vui lòng lựa chọn kịch bản khác đang mở.

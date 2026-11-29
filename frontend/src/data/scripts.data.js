@@ -761,7 +761,7 @@ export const ALL_SCRIPTS = [
     is18Plus: false,
     isActive: true,
     featured: false,
-    poster: 'thuoc-duoc-den.png ',
+    poster: 'thuoc-duoc-den.png',
     notes: ['Game không có NPC', 'Kịch bản dựa trên vụ án có thật'],
     summary: 'Tại khách sạn Cecil đầy ám ảnh, năm cá nhân không liên quan bị cuốn vào cuộc điều tra siêu nhiên dựa trên vụ án có thật.',
     synopsis: `Tại khách sạn Cecil, nơi mà những bí ẩn chưa được giải đáp và câu chuyện ma quái tụ họp, năm cá nhân không liên quan tới nhau đã bị cuốn vào một vụ điều tra siêu nhiên bí ẩn, mỗi người mang theo một mục đích riêng, họ tập hợp dưới một mái nhà với hy vọng khám phá ra những sự thật đen tối ẩn sau những bức tường của khách sạn này. Khi họ bắt đầu đi sâu vào những hiện tượng kỳ lạ và những bóng ma của quá khứ bắt đầu thách thức hiện tại của họ, liệu họ có thể làm việc cùng nhau để giải mã bí ẩn, hay những bí mật mà họ khám phá sẽ tạo ra những hậu quả đáng sợ hơn họ tưởng tượng?\nTham gia “Thược Dược Đen”, một hành trình khám phá nơi ranh giới giữa sự thật và ám ảnh trở nên mờ ảo.`

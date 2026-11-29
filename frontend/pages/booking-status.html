@@ -51,7 +51,6 @@
           root.innerHTML = `
             <div class="portal-hero">
               <div>
-                <div class="portal-eyebrow">${currentRole === 'admin' ? 'QUẢN TRỊ VIÊN' : 'ĐIỀU HÀNH QUẢN TRÒ'} — ĐỐI SOÁT THANH TOÁN PHÒNG</div>
                 <h1 class="portal-title">Đối Soát Thanh Toán Phòng #${room.id}</h1>
                 <p class="portal-subtitle">Kịch bản: ${escapeHtml(room.game?.name || room.title || '')} • Trạng thái: ${escapeHtml(formatRoomStatus(room.status))}</p>
               </div>
@@ -127,7 +126,6 @@
         root.innerHTML = `
           <div class="portal-hero">
             <div>
-              <div class="portal-eyebrow">VÉ ĐIỆN TỬ &amp; TRẠNG THÁI ĐẶT CHỖ</div>
               <h1 class="portal-title">Vé Điện Tử &amp; Trạng Thái Thanh Toán</h1>
               <p class="portal-subtitle">Mã phòng: #${room.id} • Kịch bản: ${escapeHtml(room.game?.name || room.title || '')}</p>
             </div>
