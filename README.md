@@ -214,17 +214,7 @@ Yêu cầu PHP 8.2+ (bật `pdo_mysql`, `mbstring`, `json`, `fileinfo`, `openssl
 
 ## 7. Hướng dẫn sử dụng website
 
-### 7.1. Tài khoản mẫu có sẵn trong CSDL
-
-| Vai trò | Email đăng nhập | Mật khẩu | Trang thao tác chính |
-| :--- | :--- | :--- | :--- |
-| **Quản trị viên (Admin)** | `nguyenxuanhieu@gmail.com` | `pass123456!` | `/pages/admin-portal.html` |
-| **Quản trò (DM)** | `nguyenphamyhuynh@gmail.com` | `pass123456@` | `/pages/dm-portal.html` |
-| **Người chơi (Player)** | `nguoichoi01@gmail.com` | `pass123456#` | `/pages/lobby.html` |
-
-*(Trong CSDL mẫu có sẵn 50 tài khoản người chơi từ `nguoichoi01@gmail.com` đến `nguoichoi50@gmail.com` dùng chung mật khẩu `pass123456#`.)*
-
-### 7.2. Thao tác nhanh theo từng vai trò
+Tài khoản mẫu cho các vai trò (Quản trị viên, Quản trò, Người chơi) được cung cấp riêng kèm hồ sơ nộp bài; người dùng mới có thể tự đăng ký tài khoản Người chơi trực tiếp tại trang `/pages/auth.html`.
 
 1. **Khách vãng lai:**
    - Mở trang chủ hoặc mục **Kho kịch bản** để tìm kiếm, lọc thể loại/độ khó và xem bảng giá tại mục **Bảng giá & Nội quy**.
