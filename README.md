@@ -1,243 +1,231 @@
-# Kịch Bản Sát V16 — Nền tảng đặt lịch chơi trên nền Web
+# Website Quản Lý & Đặt Lịch Kịch Bản Sát (Jubensha)
 
-Nền tảng đặt lịch chơi trực tuyến tự động, gọn nhẹ dành cho thể loại trò chơi nhập vai giải đố (Jubensha / murder mystery / kịch bản sát).
-
-> [!NOTE]
-> **Trạng thái cột mốc:** Cột mốc **P0.4 (Platform Technical Foundation)** đã được **ACCEPTED** (Nghiệm thu).<br>
-> Kiến trúc kỹ thuật cốt lõi, định tuyến, middleware, làm sạch ngoại lệ và baseline kiểm thử tự động đã được kiểm chứng. Các cổng nghiệp vụ (Player, DM, Admin) là phạm vi MVP dự kiến đã được phê duyệt, được lên lịch triển khai trong các cột mốc phát triển tiếp theo.
+Website triển khai trực tuyến: http://kichbansat.wuaze.com/
 
 ---
 
-## 1. Tổng quan dự án
+## 1. Giới thiệu dự án
 
-Kịch Bản Sát V16 cung cấp một nền tảng đặt lịch trên nền web tự động, được thiết kế chuyên biệt cho các trò chơi nhập vai bí ẩn và kịch bản sát.
+Dự án xây dựng hệ thống website quản lý và đặt lịch chơi nhập vai **Kịch Bản Sát (Jubensha)** cho trung tâm giải trí, thay thế quy trình nhận đặt chỗ thủ công qua tin nhắn.
 
-- **Cột mốc hiện tại:** P0.4 Foundation đã được nghiệm thu (xem [docs/audit/P0_4_FOUNDATION_ACCEPTANCE_REPORT.md](docs/audit/P0_4_FOUNDATION_ACCEPTANCE_REPORT.md)).
-- **Trạng thái triển khai:** Hạ tầng nền tảng và các endpoint kiểm tra trạng thái hoạt động (health check) đang vận hành. Toàn bộ các cổng nghiệp vụ là phạm vi MVP dự kiến.
-- **Baseline đặc tả:** V15 là approved business baseline (baseline nghiệp vụ đã được phê duyệt). V16 kế thừa và mở rộng các yêu cầu nghiệp vụ đã được duyệt của V15 với các đặc tả chi tiết hướng tới triển khai. [PRODUCT_SPEC_V16_Draft.md](PRODUCT_SPEC_V16_Draft.md) là bản kế nhiệm đang ở trạng thái Draft của V15 và vẫn cần được xem xét, phê duyệt chính thức.
-
----
-
-## 2. Phạm vi dự án
-
-Phạm vi MVP đã được phê duyệt bao gồm ba cổng giao diện dự kiến:
-
-- **Player Portal (Dự kiến):** Duyệt danh mục kịch bản, tạo và tham gia phòng chơi, xếp lịch phiên chơi, mô phỏng thanh toán đặt cọc, gửi yêu cầu rời phòng và theo dõi tiến trình phiên chơi.
-- **DM Portal (Dự kiến):** Tiếp nhận phân công điều phối, chấp nhận hoặc từ chối dẫn dắt phiên chơi, xem danh sách người chơi và kiểm tra thông tin địa điểm phòng chơi vật lý.
-- **Admin Portal (Dự kiến):** Quản lý phòng chơi và không gian vật lý, điều phối DM, duyệt đề xuất lịch chơi, xử lý hoàn tiền cọc và quản lý mở lại phòng chơi.
-
-Chi tiết yêu cầu nghiệp vụ đầy đủ và lộ trình triển khai công việc, xem tại [PRODUCT_SPEC_V16_Draft.md](PRODUCT_SPEC_V16_Draft.md) và [IMPLEMENTATION_PLAN_V16_Draft.md](IMPLEMENTATION_PLAN_V16_Draft.md).
+- **Công nghệ Front-end:** HTML5, CSS3, JavaScript thuần (ES6 Modules), Fetch API, không sử dụng framework.
+- **Công nghệ Back-end:** PHP 8.3 thuần (kiến trúc MVC phân tầng theo miền nghiệp vụ, PDO Prepared Statements), không sử dụng framework.
+- **Cơ sở dữ liệu:** MySQL 8.4 / MariaDB (`utf8mb4_unicode_ci`, InnoDB, 23 bảng nghiệp vụ).
+- **Mục tiêu chính:** Số hóa danh mục 42 kịch bản, tự động hóa quy trình tạo phòng, ghép nhóm, tính giá vé theo khung giờ và ưu đãi, quản lý đặt cọc/hoàn cọc, điều phối phòng vật lý và Quản trò (DM) có chống trùng lịch.
 
 ---
 
-## 3. Cấu trúc dự án
+## 2. Phân tích hệ thống
 
-Repository áp dụng kiến trúc **Feature-oriented + Layered Architecture**, phân tách rõ ràng giữa Backend PHP thuần, Frontend Vanilla JavaScript và hệ thống tài liệu dự án:
+### 2.1. Đối tượng sử dụng và phân quyền
+
+| Vai trò | Phạm vi chức năng chính |
+| :--- | :--- |
+| **Khách vãng lai (Guest)** | Xem trang chủ, tìm kiếm và lọc 42 kịch bản theo thể loại/sĩ số/độ tuổi 18+, xem chi tiết kịch bản, bảng giá, quy định, đăng ký tài khoản, đăng nhập và khôi phục mật khẩu OTP. |
+| **Người chơi (Player)** | Xem sảnh ghép phòng, tạo phòng mới (công khai/riêng tư), tham gia ghép phòng (hỗ trợ đặt nhiều ghế), đề xuất và biểu quyết khung giờ, nộp cọc 50.000đ/ghế trong hạn 2 giờ, rời phòng (khóa khi ca đang diễn ra), yêu cầu hoàn cọc, tải ảnh thẻ HSSV và đánh giá sau ca chơi. |
+| **Quản trò (DM)** | Xem lịch ca được phân công, xác nhận hoặc từ chối nhận ca, bắt đầu buổi chơi, ghi nhận vắng mặt, kết thúc buổi chơi, xác nhận tất toán tại quầy và duyệt thẻ HSSV trực tiếp. |
+| **Quản trị viên (Admin)** | Xem bảng điều khiển doanh thu và thống kê vận hành, điều phối phòng vật lý và Quản trò (chặn trùng lịch), khóa lịch phòng cho khách đặt trực tiếp, xét duyệt hoàn tiền cọc (2 bước duyệt và xác nhận chuyển khoản), duyệt thẻ HSSV, quản lý kịch bản/giá/khuyến mãi và xem nhật ký kiểm toán. |
+
+### 2.2. Quy trình nghiệp vụ cốt lõi
 
 ```text
-Booking_kich-ban-sat_PHP/
-├── backend/                       # Ứng dụng Backend PHP thuần (Native PHP)
-│   ├── app/                       # Mã nguồn ứng dụng (PSR-4 App\)
-│   │   ├── Core/                  # Nhân HTTP không phụ thuộc framework (Router, Middleware, Request, Response)
-│   │   ├── Features/              # [Dự kiến] Các lát cắt nghiệp vụ (Feature vertical slices) (.gitkeep)
-│   │   ├── Infrastructure/        # Bộ nạp cấu hình và kết nối cơ sở dữ liệu qua PDO
-│   │   └── Shared/                # [Dự kiến] Các hàm tiện ích dùng chung toàn miền (.gitkeep)
-│   ├── bootstrap/                 # Khởi tạo ứng dụng (app.php)
-│   ├── database/                  # Công cụ chẩn đoán kết nối, [Dự kiến] migrations & seeders
-│   ├── public/                    # Document root của máy chủ web (index.php Front Controller)
-│   ├── routes/                    # Khai báo các tuyến đường API (api.php)
-│   ├── tests/                     # Bộ kiểm thử tự động PHPUnit (Feature/ & Unit/)
-│   ├── .env.example               # File mẫu cấu hình biến môi trường
-│   ├── composer.json              # Cấu hình Composer và quy tắc autoloading
-│   ├── composer.lock              # Khóa phiên bản dependency (PHPUnit 11.5.58)
-│   └── phpunit.xml                # Cấu hình bộ chạy kiểm thử PHPUnit
-│
-├── frontend/                      # Ứng dụng Single Page Application bằng Vanilla JavaScript
-│   ├── index.html                 # Điểm nhập HTML chính của ứng dụng
-│   ├── public/                    # [Dự kiến] Tài nguyên tĩnh (.gitkeep)
-│   ├── src/                       # Các module mã nguồn frontend
-│   │   ├── api/                   # Lớp trừu tượng gọi HTTP client (api-client.js, health-api.js)
-│   │   ├── components/            # [Dự kiến] Các UI component tái sử dụng (.gitkeep)
-│   │   ├── layouts/               # [Dự kiến] Khung bố cục giao diện (.gitkeep)
-│   │   ├── pages/                 # Bộ điều khiển trang (hiện tại có pages/health/health-page.js)
-│   │   ├── styles/                # Định dạng CSS (reset.css, variables.css, main.css)
-│   │   ├── utils/                 # Cấu hình và tiện ích trợ giúp (config.js)
-│   │   └── app.js                 # Script khởi động ứng dụng frontend
-│   └── tests/                     # Kiểm thử tự động với Node.js (api-client.test.mjs)
-│
-├── docs/                          # Tài liệu kiến trúc, kiểm toán và cài đặt môi trường
-├── .gitignore                     # Quy tắc loại trừ file của Git
-├── IMPLEMENTATION_PLAN_V16_Draft.md # Kế hoạch triển khai (bản thảo đang xem xét)
-├── PRODUCT_SPEC_V16_Draft.md      # Đặc tả kỹ thuật (bản kế nhiệm của V15 đang ở trạng thái Draft)
-└── README.md                      # Tài liệu dự án và hướng dẫn làm quen (onboarding)
+Khám phá kịch bản -> Tạo / Ghép phòng -> Đề xuất & Chốt khung giờ
+-> Khóa phòng vật lý (đệm 30 phút) & Chốt giá vé -> Nộp cọc 50.000đ/ghế (hạn 2 giờ)
+-> Admin phân công DM -> DM bắt đầu & kết thúc ca chơi -> Tất toán phần còn lại -> Thống kê doanh thu
 ```
 
-### Trách nhiệm các thư mục chính
-
-| Thư mục | Trạng thái | Trách nhiệm |
-| :--- | :---: | :--- |
-| `backend/app/Core/` | **Implemented** | Nhân HTTP không framework: Router, Middleware, Request, Response và ExceptionHandler. |
-| `backend/app/Features/` | *Planned* (`.gitkeep`) | Nơi đặt các lát cắt nghiệp vụ trong tương lai (Controllers, Services, Repositories). |
-| `backend/app/Infrastructure/` | **Implemented** / *Planned* | Bộ đọc cấu hình môi trường (`Config.php`) và PDO `ConnectionFactory.php`. Logging đang được dự kiến. |
-| `backend/database/` | **Implemented** / *Planned* | Script kiểm tra kết nối (`verify-connection.php`). Migrations và seeders dự kiến triển khai tại Phase 1. |
-| `backend/tests/` | **Implemented** | Bộ kiểm thử tự động PHPUnit: Kiểm thử tích hợp Feature và kiểm thử đơn vị Unit. |
-| `frontend/src/` | **Implemented** / *Planned* | Client Fetch API, controller trang health, styles và cấu hình. Các component giao diện và cổng nghiệp vụ là dự kiến. |
-| `frontend/tests/` | **Implemented** | Kiểm thử tự động với Node.js cho API client: hủy request, timeout và chuẩn hóa lỗi. |
-| `docs/` | **Implemented** / *Planned* | Quyết định kiến trúc (`adr/`), báo cáo kiểm toán và nghiệm thu (`audit/`), hướng dẫn nhà phát triển (`setup/`). |
-
-*(Ghi chú: Các thư mục chỉ tồn tại cục bộ như `backend/vendor/`, `backend/.phpunit.cache/`, và file cục bộ `backend/.env` được loại trừ khỏi version control thông qua `.gitignore`).*
+- **Định giá & khuyến mãi:** Bảng giá theo khung ngày (09:00–19:59) và tối (từ 20:00). Ưu đãi Thứ Ba giảm 30% (đặt trước 24 giờ, khung 09:00–19:00) hoặc ưu đãi HSSV giảm 20.000đ/người (Thứ 2–Thứ 5, khung 09:00–19:00 khi thẻ đã duyệt); không cộng dồn, hệ thống tự chọn mức có lợi hơn.
+- **Chính sách cọc & hoàn cọc:** Cọc 50.000đ/ghế; hủy trước giờ chơi từ 24 giờ trở lên đủ điều kiện gửi yêu cầu hoàn cọc để Quản trị viên xét duyệt; khóa rời phòng khi ca chơi đang diễn ra.
 
 ---
 
-## 4. Kiến trúc hệ thống
+## 3. Kiến trúc tổng quát
 
-Kịch Bản Sát V16 tuân thủ mô hình **Feature-oriented + Layered Architecture** và không phụ thuộc vào bất kỳ framework bên ngoài nào trong thời gian chạy (runtime). Ở phía Backend, mô hình kiến trúc nội bộ **Model-View-Controller (MVC)** được áp dụng để phân tách các tầng xử lý yêu cầu HTTP, nghiệp vụ ứng dụng và truy xuất dữ liệu.
-
-### Sơ đồ luồng xử lý
+Hệ thống tổ chức theo **kiến trúc 3 tầng Same-Origin** qua một điểm vào duy nhất (`backend/public/index.php`):
 
 ```text
-Trình duyệt (Vanilla JS ES Modules)
-   │
-   │ fetch() [JSON qua HTTP]
-   ▼
-backend/public/index.php (Front Controller)
-   │
-   ▼
-App\Core\Router -> App\Core\Middleware (CORS, Bảo mật)
-   │
-   ▼
-[Các tầng nghiệp vụ mục tiêu: Phase 1+]
-Controller (Xác thực dữ liệu đầu vào & Chuẩn hóa JSON Response)
-   │
-   ▼
-Application Service (Xử lý nghiệp vụ & Bảo vệ trạng thái State Machine)
-   │
-   ▼
-Repository (Truy vấn tham số hóa qua PDO Prepared Statements)
-   │
-   ▼
-Cơ sở dữ liệu MySQL (utf8mb4, Strict Mode)
+[Trình duyệt: HTML5 / CSS3 / JS ES6 Modules]
+                    |
+          HTTP(S) / JSON (Same-Origin)
+                    v
+[Tầng Back-end: PHP 8.3 Front Controller]
+   ├── Static Router      -> Phục vụ trang giao diện trong frontend/
+   └── API Router (/api/v1/*)
+        ├── Middleware    -> CORS -> Rate Limit -> CSRF -> Auth/RBAC
+        ├── Features (10) -> Controller -> Service -> Repository
+        └── Infrastructure-> PDO ConnectionFactory & TransactionManager
+                    |
+         PDO Prepared Statements
+                    v
+[Tầng CSDL: MySQL 8.4 / MariaDB — 23 bảng nghiệp vụ]
 ```
 
-- **Foundation hiện tại (Cột mốc P0.4):** Front Controller, HTTP Router, CORS Middleware, các lớp trừu tượng Request/Response, ExceptionHandler kèm cơ chế làm sạch thông tin nhạy cảm, và PDO Connection Factory. Phục vụ endpoint `GET /api/health`.
-- **Kiến trúc nghiệp vụ mục tiêu (Phase 1+):** Logic nghiệp vụ, các domain controller, application service, repository và các bảng dữ liệu quan hệ sẽ được đưa vào theo từng lát cắt nghiệp vụ (vertical slice).
-- **Quy tắc an toàn dữ liệu:** Mọi truy vấn liên quan đến tham số động hoặc dữ liệu từ bên ngoài bắt buộc phải sử dụng PDO prepared statements với bound parameters. Nghiêm cấm hoàn toàn việc nối chuỗi trực tiếp từ dữ liệu chưa qua kiểm chứng.
+**Các cơ chế bảo mật chính:**
+- **Chống SQL Injection:** 100% truy vấn dùng PDO Prepared Statements, tắt chế độ giả lập Prepared Statements và ràng buộc kiểu dữ liệu tường minh.
+- **Xác thực & phiên:** Băm mật khẩu một chiều bằng Bcrypt, tái tạo mã phiên sau khi đăng nhập, cookie đặt `HttpOnly` và `SameSite=Lax`.
+- **Chống CSRF, XSS và IDOR:** Kiểm tra mã CSRF cho mọi yêu cầu ghi dữ liệu, thoát ký tự HTML khi xuất giao diện, kiểm tra quyền sở hữu tài nguyên và bảo vệ tệp ảnh thẻ HSSV ngoài thư mục công khai.
+- **Toàn vẹn dữ liệu đồng thời:** Áp dụng giao dịch nguyên tử (Transaction) kết hợp khóa dòng đọc ghi khi ghép phòng và xét duyệt hoàn tiền.
 
 ---
 
-## 5. Công nghệ sử dụng
+## 4. Cấu trúc Source Code
 
-| Công nghệ | Phiên bản tối thiểu / Yêu cầu | Baseline môi trường đã xác minh | Mục đích |
-| :--- | :--- | :--- | :--- |
-| **PHP CLI** | 8.2+ | PHP 8.4.27 (cli) ZTS x64 | Runtime API Backend & máy chủ phát triển tích hợp |
-| **PHP Extensions** | Bắt buộc | `pdo`, `pdo_mysql`, `mbstring`, `openssl`, `fileinfo`, `json`, `session` | Các khả năng runtime cốt lõi |
-| **MySQL Server** | 8.0+ | MySQL Community Server 8.0.44 | Cơ sở dữ liệu quan hệ (dịch vụ Windows: `MySQL80`) |
-| **Composer** | 2.x | Composer 2.11-dev | Autoloading chuẩn PSR-4 & quản lý dev dependency |
-| **Node.js** | 20+ | Node.js 24.22.1 | Trình chạy kiểm thử tích hợp sẵn (`node --test`) cho frontend |
-| **PHPUnit** | ^11.5 | PHPUnit 11.5.58 | Khung kiểm thử tự động Backend |
-| **Frontend** | Trình duyệt hiện đại | HTML5, CSS3, Vanilla JS ES Modules | Client trình duyệt thuần, không phụ thuộc build toolchain |
-| **Git** | 2.40+ | Git 2.52.0.windows.1 | Quản lý mã nguồn theo mô hình local-first |
-| **Nền tảng** | Windows 10/11 x64 | Windows 11 Native (Không dùng Docker) | Môi trường hệ điều hành phát triển |
+```text
+kich-ban-sat-php/
+├── Dockerfile                         # Cấu hình đóng gói PHP 8.3 + PDO MySQL
+├── docker-compose.yml                 # Chạy đồng thời MySQL 8.4 (3307) và App PHP (8000)
+├── README.md                          # Giới thiệu, kiến trúc, ERD, triển khai và hướng dẫn sử dụng
+├── backend/
+│   ├── app/
+│   │   ├── Core/                      # Application, Router, Request, Response, Middleware, Exceptions
+│   │   ├── Features/                  # 10 miền nghiệp vụ độc lập (Controller -> Service -> Repository):
+│   │   │                              #   Booking, DMManagement, GameCatalog, GameroomManagement,
+│   │   │                              #   Identity, Notification, PaymentRefund, Pricing,
+│   │   │                              #   Promotion, VenueScheduling
+│   │   ├── Infrastructure/            # Kết nối PDO an toàn, BaseRepository, TransactionManager
+│   │   └── Shared/                    # Enums trạng thái, AuditLogService, RoomSeatHelper
+│   ├── bin/                           # cron.php (xử lý quá hạn định kỳ), seed.php (dữ liệu mẫu)
+│   ├── bootstrap/app.php              # Nạp cấu hình .env và PSR-4 Fallback Autoloader
+│   ├── config/                        # Cấu hình ứng dụng, CORS, CSDL, phiên
+│   ├── database/
+│   │   └── kich_ban_sat_v3_clean.sql  # Lược đồ chuẩn 23 bảng + dữ liệu khởi tạo
+│   ├── public/index.php               # Front Controller phục vụ đồng thời Frontend và API
+│   ├── routes/api.php                 # Khai báo toàn bộ các đầu mối REST API
+│   ├── storage/                       # Lưu ảnh thẻ HSSV và phiên OTP có kiểm soát quyền truy cập
+│   ├── tests/                         # Bộ kiểm thử tự động PHPUnit (Unit & Feature)
+│   └── .env.example                   # Mẫu biến môi trường (không chứa mật khẩu thật)
+└── frontend/
+    ├── index.html                     # Trang chủ
+    ├── pages/                         # 11 trang chức năng: scenarios, scenario-detail, info, auth,
+    │                                  # lobby, create-room, room-detail, booking-status, profile,
+    │                                  # dm-portal, admin-portal
+    └── src/                           # api-client, logic nghiệp vụ, pages-js, styles, assets/images
+```
 
 ---
 
-## 6. Cài đặt và cấu hình
+## 5. Sơ đồ cơ sở dữ liệu (ERD)
 
-### Bước 1: Mở Terminal & Kiểm tra PATH
-Mở Windows PowerShell tại thư mục gốc của repository:
-```powershell
-cd /path/to/Booking_kich-ban-sat_PHP
+Cơ sở dữ liệu `kich_ban_sat_v3` gồm **23 bảng nghiệp vụ** (kèm bảng `phinxlog` quản lý lịch sử migration):
+
+```mermaid
+erDiagram
+    roles ||--o{ users : "role_id"
+    users ||--o{ notifications : "user_id"
+    users ||--o{ audit_logs : "user_id"
+    users ||--o{ game_rooms : "creator_id"
+    users ||--o{ room_participants : "user_id"
+    users ||--o{ dm_assignments : "dm_user_id"
+    users ||--o{ refunds : "reviewed_by"
+
+    games ||--o{ game_configurations : "game_id"
+    games ||--o{ game_prices : "game_id"
+    games ||--o{ game_rooms : "game_id"
+    game_configurations ||--o{ game_rooms : "game_configuration_id"
+
+    venues ||--o{ physical_rooms : "venue_id"
+    venues ||--o{ game_rooms : "target_venue_id"
+    physical_rooms ||--o{ offline_room_blocks : "physical_room_id"
+    physical_rooms ||--o{ sessions : "physical_room_id"
+
+    promotions ||--o{ game_rooms : "price_promotion_id"
+    promotions ||--o{ participant_price_snapshots : "promotion_id"
+
+    game_rooms ||--o{ room_participants : "game_room_id"
+    game_rooms ||--o{ schedule_proposals : "game_room_id"
+    game_rooms ||--o{ dm_assignments : "game_room_id"
+    game_rooms ||--o{ sessions : "game_room_id"
+
+    schedule_proposals ||--o{ schedule_responses : "schedule_proposal_id"
+    schedule_proposals ||--o{ sessions : "schedule_proposal_id"
+    dm_assignments ||--o{ sessions : "dm_assignment_id"
+
+    room_participants ||--o{ participant_price_snapshots : "room_participant_id"
+    room_participants ||--o{ player_payments : "room_participant_id"
+    player_payments ||--o{ payment_transactions : "player_payment_id"
+    player_payments ||--o{ refunds : "player_payment_id"
 ```
-Đảm bảo các lệnh `php`, `composer`, `node` và `mysql` đã sẵn sàng trong phiên làm việc PowerShell. Nếu chưa được cấu hình biến môi trường toàn hệ thống, hãy thêm đường dẫn của chúng vào `$env:PATH` cho phiên hiện tại (xem đường dẫn mẫu trong [docs/setup/PREREQUISITES.md](docs/setup/PREREQUISITES.md)).
 
-### Bước 2: Cấu hình biến môi trường
-Sao chép cấu hình mẫu từ file template:
-```powershell
-Copy-Item backend/.env.example backend/.env
-```
-Mở file `backend/.env` và cập nhật thông tin đăng nhập cơ sở dữ liệu MySQL cục bộ của bạn (`DB_DATABASE`, `DB_USERNAME`, `DB_PASSWORD`). Tuyệt đối không commit file `.env` lên Git.
+**Phân nhóm 23 bảng nghiệp vụ:**
+- **Người dùng & Hệ thống (5 bảng):** `roles`, `users`, `notifications`, `audit_logs`, `idempotency_records`.
+- **Kịch bản, Giá & Khuyến mãi (5 bảng):** `games`, `game_configurations`, `game_prices`, `promotions`, `outbox_events`.
+- **Phòng ghép & Thanh toán (6 bảng):** `game_rooms`, `room_participants`, `participant_price_snapshots`, `player_payments`, `payment_transactions`, `refunds`.
+- **Địa điểm & Điều phối ca chơi (7 bảng):** `venues`, `physical_rooms`, `offline_room_blocks`, `dm_assignments`, `sessions`, `schedule_proposals`, `schedule_responses`.
 
-### Bước 3: Cài đặt các gói phụ thuộc Backend
-```powershell
-cd backend
-composer install
-cd ..
-```
-
-### Bước 4: Kiểm tra kết nối cơ sở dữ liệu (Tùy chọn)
-Chạy script kiểm tra kết nối PDO tới dịch vụ MySQL cục bộ:
-```powershell
-php backend/database/verify-connection.php
-```
-*(Yêu cầu dịch vụ MySQL đang chạy và cơ sở dữ liệu khớp với cấu hình `DB_DATABASE` đã được tạo sẵn. Các migration tạo bảng sẽ được triển khai trong Phase 1).*
-
-Xem chi tiết kết quả kiểm toán môi trường tại [docs/setup/ENVIRONMENT_AUDIT.md](docs/setup/ENVIRONMENT_AUDIT.md).
+*Ghi chú lưu trữ:* Đánh giá sau ca chơi được lưu trực tiếp trong `audit_logs` (gắn với mã ca chơi, dữ liệu sao/nhận xét ở cột JSON); mã khôi phục mật khẩu OTP được băm SHA-256 có thời hạn 10 phút, lưu tạm trong `backend/storage/` và ghi vết yêu cầu tại `audit_logs`.
 
 ---
 
-## 7. Khởi chạy ứng dụng
+## 6. Cách triển khai
 
-### 7.1. Khởi chạy máy chủ Backend API
-```powershell
-php -S 127.0.0.1:8080 -t backend/public backend/public/index.php
-```
-Kiểm tra endpoint health check tại `http://127.0.0.1:8080/api/health`. Phản hồi JSON mẫu kỳ vọng:
-```json
-{"success":true,"data":{"status":"ok","application":"Kich Ban Sat","version":"16"}}
+### 6.1. Chạy cục bộ bằng Docker (khuyến nghị)
+
+Yêu cầu đã cài và bật Docker Desktop.
+
+```bash
+git clone -b feat/truong-backend-stage3 https://github.com/nguyenxuanhieu2903/kich-ban-sat-php.git
+cd kich-ban-sat-php
+docker compose up -d --build
 ```
 
-### 7.2. Khởi chạy máy chủ Frontend
-Mở một cửa sổ PowerShell riêng biệt và chạy:
-```powershell
-php -S 127.0.0.1:3000 -t frontend
+Sau 10–15 giây để MySQL 8.4 tự động nạp `backend/database/kich_ban_sat_v3_clean.sql`, truy cập:
+- Website: `http://localhost:8000`
+- Kiểm tra kết nối: `http://localhost:8000/api/v1/health`
+
+Một số lệnh quản lý container:
+```bash
+docker compose ps
+docker compose down
+docker compose down -v && docker compose up -d --build
 ```
-Mở địa chỉ `http://127.0.0.1:3000` trên trình duyệt web để truy cập giao diện kiểm tra trạng thái hoạt động của Platform Foundation.
+
+### 6.2. Chạy cục bộ trên Laragon / XAMPP (không dùng Docker)
+
+Yêu cầu PHP 8.2+ (bật `pdo_mysql`, `mbstring`, `json`, `fileinfo`, `openssl`) và MySQL 8.0+ / MariaDB 10.6+.
+
+1. Tạo cơ sở dữ liệu `kich_ban_sat_v3` với collation `utf8mb4_unicode_ci`.
+2. Nhập tệp `backend/database/kich_ban_sat_v3_clean.sql` vào CSDL vừa tạo.
+3. Sao chép `backend/.env.example` thành `backend/.env` và điền thông số kết nối:
+   ```ini
+   APP_ENV=local
+   APP_DEBUG=true
+   APP_URL=http://127.0.0.1:8000
+   DB_HOST=127.0.0.1
+   DB_PORT=3306
+   DB_DATABASE=kich_ban_sat_v3
+   DB_USERNAME=root
+   DB_PASSWORD=
+   ALLOWED_ORIGINS=http://127.0.0.1:8000,http://localhost:8000
+   ```
+4. Khởi chạy máy chủ tại thư mục gốc dự án:
+   ```bash
+   php -S 127.0.0.1:8000 -t backend/public backend/public/index.php
+   ```
+5. Mở trình duyệt truy cập `http://127.0.0.1:8000`.
+
+### 6.3. Triển khai lên Shared Hosting (InfinityFree / Apache)
+
+1. Tạo CSDL MySQL trên hosting và nhập tệp `backend/database/kich_ban_sat_v3_clean.sql`.
+2. Tải hai thư mục `backend/` và `frontend/` (không tải `.git/`, `tests/`, `vendor/`) lên `htdocs/`.
+3. Tạo tệp `htdocs/index.php` điều hướng vào `backend/public/index.php` và tệp `htdocs/.htaccess` chặn truy cập trực tiếp `backend/` và `.env`, đồng thời chuyển toàn bộ request qua `index.php`.
+4. Tạo tệp `htdocs/backend/.env` với thông tin máy chủ CSDL do hosting cung cấp.
 
 ---
 
-## 8. Kiểm thử
+## 7. Hướng dẫn sử dụng website
 
-Thực thi các bộ kiểm thử tự động từ thư mục gốc của repository:
+Tài khoản mẫu cho các vai trò (Quản trị viên, Quản trò, Người chơi) được cung cấp riêng kèm hồ sơ nộp bài; người dùng mới có thể tự đăng ký tài khoản Người chơi trực tiếp tại trang `/pages/auth.html`.
 
-```powershell
-# 1. Bộ kiểm thử tự động Backend PHPUnit (52 tests, 190 assertions)
-cd backend
-.\vendor\bin\phpunit
-composer validate
-cd ..
-
-# 2. Bộ kiểm thử tự động Frontend chạy trên Node.js (7 tests)
-node --test frontend/tests/api-client.test.mjs
-```
-
-> [!NOTE]
-> Các chỉ số trên đại diện cho **baseline Foundation** đã được kiểm chứng. Các bài test cho từng chức năng nghiệp vụ sẽ được bổ sung song song với quá trình triển khai tính năng trong Phase 1+. Xem nhật ký kiểm thử chi tiết tại [docs/setup/FOUNDATION_VERIFICATION.md](docs/setup/FOUNDATION_VERIFICATION.md).
-
----
-
-## 9. Quy trình Git
-
-- **Cấu trúc nhánh (Branch Structure):**
-  - `main`: Nhánh chứa mã nguồn sẵn sàng cho môi trường production, chỉ nhận các mốc phát hành đã nghiệm thu.
-  - `develop`: Nhánh tích hợp chính cho quá trình phát triển thường nhật.
-  - Nhánh chức năng: `feat/<tên-chức-năng>`, `fix/<tên-lỗi>`, `test/<phạm-vi-kiểm-thử>`.
-- **Quy tắc làm việc:**
-  - Mọi nhánh tính năng đều phải được rẽ nhánh từ `develop` và tạo Pull Request (PR) hợp nhất về lại `develop`.
-  - Các bản phát hành từ `develop` được hợp nhất sang `main` thông qua Release Pull Request sau khi đạt nghiệm thu mốc.
-  - Toàn bộ bài kiểm tra (`phpunit`, `node --test`) và lệnh kiểm tra `composer validate` phải vượt qua thành công trước khi mở PR.
-  - Bắt buộc phải có review từ thành viên khác (peer review) trước khi merge.
-- **Quy chuẩn thông điệp commit (Commit Format):** `<type>: <mô tả ngắn>` (`feat`, `fix`, `chore`, `docs`, `refactor`, `test`, `security`).
-- **Kỷ luật mã nguồn:** Tuyệt đối không commit các file cấu hình `.env`, thông tin bảo mật hoặc thư mục phụ thuộc `vendor/`.
-
----
-
-## 10. Tài liệu tham khảo
-
-Để nắm rõ các tài liệu kỹ thuật chi tiết và hồ sơ kiến trúc, vui lòng tham khảo:
-- [PRODUCT_SPEC_V16_Draft.md](PRODUCT_SPEC_V16_Draft.md) — Đặc tả sản phẩm & kỹ thuật (bản thảo kế nhiệm của V15).
-- [IMPLEMENTATION_PLAN_V16_Draft.md](IMPLEMENTATION_PLAN_V16_Draft.md) — Kế hoạch và lộ trình triển khai qua các giai đoạn.
-- [docs/adr/ADR-0001-project-foundation.md](docs/adr/ADR-0001-project-foundation.md) — Bản ghi quyết định kiến trúc nền tảng (ADR).
-- [docs/setup/PREREQUISITES.md](docs/setup/PREREQUISITES.md) — Yêu cầu tiên quyết cho máy trạm phát triển.
-- [docs/setup/ENVIRONMENT_AUDIT.md](docs/setup/ENVIRONMENT_AUDIT.md) — Báo cáo kiểm toán môi trường và phần mở rộng PHP.
-- [docs/setup/FOUNDATION_VERIFICATION.md](docs/setup/FOUNDATION_VERIFICATION.md) — Quy trình xác minh chi tiết và sổ tay lệnh chạy thử.
-- [docs/audit/P0_4_FOUNDATION_ACCEPTANCE_REPORT.md](docs/audit/P0_4_FOUNDATION_ACCEPTANCE_REPORT.md) — Báo cáo nghiệm thu chính thức cột mốc P0.4 Foundation.
+1. **Khách vãng lai:**
+   - Mở trang chủ hoặc mục **Kho kịch bản** để tìm kiếm, lọc thể loại/độ khó và xem bảng giá tại mục **Bảng giá & Nội quy**.
+   - Vào **Đăng nhập / Đăng ký** để tạo tài khoản mới hoặc khôi phục mật khẩu bằng Email + Số điện thoại + mã OTP.
+2. **Người chơi:**
+   - Sau khi đăng nhập, vào **Sảnh ghép phòng** để chọn phòng đang tuyển hoặc nhấn **Tạo phòng mới** để chọn kịch bản, khung giờ và tạm tính giá vé/tiền cọc.
+   - Tại trang **Chi tiết phòng**, theo dõi danh sách thành viên, nộp cọc giữ chỗ 50.000đ/ghế trong hạn 2 giờ, rời phòng (khi ca chưa bắt đầu) hoặc gửi yêu cầu hoàn cọc khi đủ điều kiện.
+   - Tại mục **Hồ sơ cá nhân**, cập nhật thông tin và tải ảnh thẻ HSSV để hưởng ưu đãi sau khi được duyệt.
+3. **Quản trò (DM):**
+   - Đăng nhập bằng tài khoản DM để vào **Cổng Quản Trò**, xác nhận nhận ca được phân công.
+   - Khi buổi chơi diễn ra, bấm **Bắt đầu ca**, cập nhật ghi chú/vắng mặt nếu có, bấm **Kết thúc ca** và **Xác nhận tất toán** phần chi phí còn lại.
+4. **Quản trị viên (Admin):**
+   - Đăng nhập bằng tài khoản Admin để vào **Cổng Quản Trị**.
+   - Theo dõi doanh thu thuần và trạng thái phòng tại **Tổng quan**; gán phòng vật lý/DM tại **Điều phối**; duyệt yêu cầu hoàn cọc tại **Duyệt Hoàn tiền**; duyệt thẻ HSSV tại **Người dùng**; cập nhật kịch bản/khuyến mãi và kiểm tra **Nhật ký hệ thống**.

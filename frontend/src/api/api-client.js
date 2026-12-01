@@ -1,140 +1,42 @@
-import { config } from '../utils/config.js';
+// src/api/api-client.js
+const API_CONFIG = {
+  USE_MOCK: true, // Đổi thành false khi ghép với PHP Backend
+  BASE_URL: 'http://localhost/kich-ban-sat-php/backend/api',
+};
 
-export class ApiError extends Error {
-  constructor(message, status = 0, code = 'NETWORK_ERROR', details = null) {
-    super(message);
-    this.name = 'ApiError';
-    this.status = status;
-    this.code = code;
-    this.details = details;
+function generateIdempotencyKey() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
   }
+  return `kbs-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-/**
- * Native Fetch API wrapper providing uniform JSON request handling,
- * error normalization, cancellation, and lifecycle states.
- */
-class ApiClient {
-  constructor(baseUrl = config.apiBaseUrl) {
-    this.baseUrl = baseUrl.replace(/\/+$/, '');
+export async function apiRequest(endpoint, options = {}) {
+  if (API_CONFIG.USE_MOCK) {
+    throw new Error('MOCK_MODE_ACTIVE');
   }
 
-  async request(endpoint, options = {}) {
-    const url = `${this.baseUrl}/${endpoint.replace(/^\/+/, '')}`;
-    const headers = {
-      'Accept': 'application/json',
-      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(options.headers || {}),
-    };
+  const method = (options.method || 'GET').toUpperCase();
+  const isMutation = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);
+  const token = localStorage.getItem('kbs_token');
 
-    const controller = new AbortController();
-    const timeoutMs = options.timeout || config.defaultTimeoutMs;
-    let isTimeout = false;
-    let abortListener = null;
+  const headers = {
+    'Content-Type': 'application/json',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(isMutation ? { 'Idempotency-Key': options.idempotencyKey || generateIdempotencyKey() } : {}),
+    ...options.headers,
+  };
 
-    const timeout = setTimeout(() => {
-      isTimeout = true;
-      controller.abort();
-    }, timeoutMs);
+  const response = await fetch(`${API_CONFIG.BASE_URL}${endpoint}`, {
+    ...options,
+    method,
+    headers,
+  });
 
-    // Compose caller signal with internal timeout controller to preserve cancellation
-    if (options.signal) {
-      if (options.signal.aborted) {
-        controller.abort(options.signal.reason);
-      } else {
-        abortListener = () => {
-          controller.abort(options.signal.reason);
-        };
-        options.signal.addEventListener('abort', abortListener, { once: true });
-      }
-    }
-
-    try {
-      const response = await fetch(url, {
-        credentials: options.credentials || 'same-origin',
-        ...options,
-        headers,
-        signal: controller.signal,
-      });
-
-      let data = null;
-      const contentType = response.headers.get('content-type') || '';
-      if (contentType.includes('application/json')) {
-        try {
-          data = await response.json();
-        } catch (jsonErr) {
-          throw new ApiError('Failed to parse server response as JSON', response.status, 'INVALID_JSON_RESPONSE');
-        }
-      } else {
-        data = await response.text();
-      }
-
-      if (!response.ok) {
-        const errorInfo = (typeof data === 'object' && data?.error) ? data.error : null;
-        const message = errorInfo?.message || `HTTP Request failed with status ${response.status}`;
-        const code = errorInfo?.code || `HTTP_${response.status}`;
-        const details = errorInfo?.details || null;
-
-        throw new ApiError(message, response.status, code, details);
-      }
-
-      return data;
-    } catch (err) {
-      if (err instanceof ApiError) {
-        throw err;
-      }
-
-      if (err.name === 'AbortError') {
-        if (isTimeout) {
-          throw new ApiError(`Request timed out after ${timeoutMs}ms`, 0, 'REQUEST_TIMEOUT');
-        }
-
-        const reason = options.signal?.reason;
-        const message = typeof reason === 'string'
-          ? reason
-          : (reason instanceof Error ? reason.message : 'Request was aborted by caller');
-
-        throw new ApiError(message, 0, 'REQUEST_ABORTED', { reason });
-      }
-
-      // Network unreachable, DNS failure, CORS blocked
-      throw new ApiError(
-        'Unable to reach backend service. Please verify that the API server is running.',
-        0,
-        'NETWORK_FAILURE',
-        { originalError: err.message }
-      );
-    } finally {
-      clearTimeout(timeout);
-      if (options.signal && abortListener) {
-        options.signal.removeEventListener('abort', abortListener);
-      }
-    }
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({}));
+    throw new Error(err.message || `Lỗi HTTP ${response.status}`);
   }
 
-  get(endpoint, options = {}) {
-    return this.request(endpoint, { ...options, method: 'GET' });
-  }
-
-  post(endpoint, body = {}, options = {}) {
-    return this.request(endpoint, {
-      ...options,
-      method: 'POST',
-      body: JSON.stringify(body),
-    });
-  }
-
-  put(endpoint, body = {}, options = {}) {
-    return this.request(endpoint, {
-      ...options,
-      method: 'PUT',
-      body: JSON.stringify(body),
-    });
-  }
-
-  delete(endpoint, options = {}) {
-    return this.request(endpoint, { ...options, method: 'DELETE' });
-  }
+  return response.json();
 }
-
-export const apiClient = new ApiClient();

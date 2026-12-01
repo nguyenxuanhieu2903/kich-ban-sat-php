@@ -42,8 +42,13 @@ class Config
                             $value = substr($value, 1, -1);
                         }
 
-                        self::$repository[$name] = $value;
-                        if (!array_key_exists($name, $_ENV)) {
+                        $osEnv = getenv($name);
+                        if ($osEnv !== false) {
+                            self::$repository[$name] = $osEnv;
+                        } elseif (array_key_exists($name, $_ENV)) {
+                            self::$repository[$name] = $_ENV[$name];
+                        } else {
+                            self::$repository[$name] = $value;
                             $_ENV[$name] = $value;
                         }
                     }
@@ -84,6 +89,9 @@ class Config
      */
     public static function set(string $key, mixed $value): void
     {
+        if (!self::$loaded) {
+            self::load();
+        }
         self::$repository[$key] = $value;
     }
 
